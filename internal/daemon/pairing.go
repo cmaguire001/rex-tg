@@ -31,9 +31,6 @@ const (
 	pairingAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 )
 
-// pairingKeys are the kv keys of a live pairing code.
-var pairingKeys = []string{"pairing_code_hash", "pairing_expires_at", "pairing_attempts", pairingSenders}
-
 // NewPairingCode creates a one-time pairing code, stores its hash with a
 // 10-minute expiry, and returns the code for `rex-tg login` to print.
 func NewPairingCode(ctx context.Context, st *store.Store, now time.Time) (string, error) {
@@ -49,14 +46,17 @@ func NewPairingCode(ctx context.Context, st *store.Store, now time.Time) (string
 		code = append(code, pairingAlphabet[int(b)%len(pairingAlphabet)])
 	}
 	c := string(code)
-	// One transaction: a half-saved code (new hash, old expiry or counts)
-	// must never be the state a crash leaves behind.
-	if err := st.UpdateKV(ctx, map[string]string{
-		"pairing_code_hash":  codeHash(c),
-		"pairing_expires_at": strconv.FormatInt(now.Add(pairingTTL).UnixMilli(), 10),
-		"pairing_attempts":   "0",
-	}, []string{pairingSenders}); err != nil {
+	if err := st.Set(ctx, "pairing_code_hash", codeHash(c)); err != nil {
 		return "", fmt.Errorf("daemon: save pairing code: %w", err)
+	}
+	if err := st.Set(ctx, "pairing_expires_at", strconv.FormatInt(now.Add(pairingTTL).UnixMilli(), 10)); err != nil {
+		return "", fmt.Errorf("daemon: save pairing expiry: %w", err)
+	}
+	if err := st.Set(ctx, "pairing_attempts", "0"); err != nil {
+		return "", fmt.Errorf("daemon: save pairing attempts: %w", err)
+	}
+	if err := st.Delete(ctx, pairingSenders); err != nil {
+		return "", fmt.Errorf("daemon: clear pairing senders: %w", err)
 	}
 	return c, nil
 }
@@ -97,14 +97,11 @@ func (d *daemon) tryPair(m *telegram.Message) {
 	got := codeHash(r.Args)
 	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 		senders[from]++
-		set := map[string]string{"pairing_attempts": strconv.FormatInt(total+1, 10)}
+		d.kvSetInt("pairing_attempts", total+1)
 		if b, err := json.Marshal(senders); err == nil {
-			set[pairingSenders] = string(b)
-		} else {
-			d.log.Error("marshal pairing senders", "err", err)
-		}
-		if err := d.st.UpdateKV(ctx, set, nil); err != nil {
-			d.log.Error("save pairing attempts", "err", err)
+			if err := d.st.Set(ctx, pairingSenders, string(b)); err != nil {
+				d.log.Warn("save pairing senders", "err", err)
+			}
 		}
 		d.log.Warn("wrong pairing code", "from", m.From.ID, "attempts", senders[from], "total", total+1)
 		return
@@ -117,18 +114,12 @@ func (d *daemon) tryPair(m *telegram.Message) {
 		d.say(m.Chat.ID, m.MessageThreadID, "⌛ This pairing code has expired. Run <code>rex-tg pair</code> on your Mac for a new one.", nil)
 		return
 	}
-	// One transaction: the owner and the spent code change together, so a
-	// crash cannot leave an owner user without its chat (which would reject
-	// everyone while doctor reports an owner), or a live code behind a
-	// paired owner. On failure nothing is saved and the code stays valid,
-	// so sending it again can still pair.
-	if err := d.st.UpdateKV(ctx, map[string]string{
-		"owner_user_id": strconv.FormatInt(m.From.ID, 10),
-		"owner_chat_id": strconv.FormatInt(m.Chat.ID, 10),
-	}, pairingKeys); err != nil {
-		d.log.Error("save the owner", "err", err)
-		d.say(m.Chat.ID, m.MessageThreadID, "⚠️ The code was right, but rex-tg could not save the pairing. Send the same code again.", nil)
-		return
+	d.kvSetInt("owner_user_id", m.From.ID)
+	d.kvSetInt("owner_chat_id", m.Chat.ID)
+	for _, k := range []string{"pairing_code_hash", "pairing_expires_at", "pairing_attempts", pairingSenders} {
+		if err := d.st.Delete(ctx, k); err != nil {
+			d.log.Warn("clear pairing value", "key", k, "err", err)
+		}
 	}
 	d.ownerUser, d.ownerChat = m.From.ID, m.Chat.ID
 	d.log.Info("paired", "owner", m.From.ID)

@@ -426,32 +426,3 @@ func TestMigrateV3ToV4KeepsParts(t *testing.T) {
 		t.Fatalf("image part: %+v", p)
 	}
 }
-
-// UpdateKV applies every set and delete, or none of them: a failure part
-// way (here a trigger that refuses one key) leaves the old state whole.
-func TestUpdateKVIsAtomic(t *testing.T) {
-	s := newStore(t)
-	noErr(t, s.Set(ctx, "keep", "old"))
-	noErr(t, s.Set(ctx, "gone", "old"))
-	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER refuse_boom BEFORE INSERT ON kv
-		WHEN NEW.key = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
-		t.Fatal(err)
-	}
-	err := s.UpdateKV(ctx, map[string]string{"keep": "new", "boom": "x"}, []string{"gone"})
-	if err == nil {
-		t.Fatal("UpdateKV with a refused key succeeded")
-	}
-	if v, ok, _ := s.Get(ctx, "keep"); !ok || v != "old" {
-		t.Errorf("keep = %q, %v after the failed update, want the old value", v, ok)
-	}
-	if v, ok, _ := s.Get(ctx, "gone"); !ok || v != "old" {
-		t.Errorf("gone = %q, %v after the failed update, want it kept", v, ok)
-	}
-	noErr(t, s.UpdateKV(ctx, map[string]string{"keep": "new"}, []string{"gone"}))
-	if v, ok, _ := s.Get(ctx, "keep"); !ok || v != "new" {
-		t.Errorf("keep = %q, %v, want new", v, ok)
-	}
-	if _, ok, _ := s.Get(ctx, "gone"); ok {
-		t.Error("gone is still stored after the update")
-	}
-}

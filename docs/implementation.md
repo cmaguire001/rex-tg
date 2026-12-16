@@ -276,7 +276,6 @@ AckInbound(updateID int64, eventKey string) error
 Get(key string) (string, bool, error)
 Set(key, value string) error
 Delete(key string) error
-UpdateKV(set map[string]string, deleteKeys []string) error // one transaction; deletes first, so a key in both ends set
 
 // Latest desired reaction per Telegram message (kv-backed; seven-day recovery)
 type PendingReaction struct { ChatID, MessageID int64; Emoji string; UpdatedAt time.Time }

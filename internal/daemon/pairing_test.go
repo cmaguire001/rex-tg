@@ -107,25 +107,3 @@ func TestPairingNewCodeClearsCounts(t *testing.T) {
 	e.tg.PushMessage(chatID, 0, ownerID, "/start "+code)
 	e.waitText(0, "Paired")
 }
-
-// If saving the owner fails, nothing is stored and the code stays valid,
-// so sending the same code again still pairs.
-func TestPairingSaveFailureKeepsCodeValid(t *testing.T) {
-	e := newEnv(t)
-	code := pairingCode(t, e)
-	e.start()
-	sqliteExec(t, e.cfg.DBPath(), `CREATE TRIGGER refuse_owner BEFORE INSERT ON kv
-		WHEN NEW.key = 'owner_user_id' BEGIN SELECT RAISE(ABORT, 'refuse owner'); END`)
-	e.tg.PushMessage(chatID, 0, ownerID, "/start "+code)
-	e.waitText(0, "could not save the pairing")
-	st := e.peek()
-	if _, ok, _ := st.Get(context.Background(), "owner_user_id"); ok {
-		t.Fatal("owner_user_id stored after the failed save")
-	}
-	if _, ok, _ := st.Get(context.Background(), "pairing_code_hash"); !ok {
-		t.Fatal("pairing code cleared after the failed save")
-	}
-	sqliteExec(t, e.cfg.DBPath(), "DROP TRIGGER refuse_owner")
-	e.tg.PushMessage(chatID, 0, ownerID, "/start "+code)
-	e.waitText(0, "Paired")
-}

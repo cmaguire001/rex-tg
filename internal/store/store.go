@@ -511,23 +511,3 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	}
 	return nil
 }
-
-// UpdateKV sets and deletes small values in one transaction, so a state
-// change that spans several keys is never seen half done, also after a
-// crash. Deletes run first, so a key in both ends with its set value.
-func (s *Store) UpdateKV(ctx context.Context, set map[string]string, deleteKeys []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		for _, key := range deleteKeys {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM kv WHERE key=?`, key); err != nil {
-				return fmt.Errorf("store: delete %q: %w", key, err)
-			}
-		}
-		for key, value := range set {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO kv(key,value) VALUES(?,?)
-				ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value); err != nil {
-				return fmt.Errorf("store: set %q: %w", key, err)
-			}
-		}
-		return nil
-	})
-}
