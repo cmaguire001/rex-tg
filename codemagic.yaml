@@ -1,0 +1,50 @@
+# Temporary Codemagic config for Chris's fork only (cmaguire001/rex-tg).
+# NOT for upstream arrokh/rex-tg — never include in a PR.
+# Purpose: backup Mac (M2) to run rex-tg's real macOS checks when
+# GitHub-hosted Mac runners are capacity-blocked.
+# No triggering: section = manual builds only, no minutes burned on push.
+# Place at repo root on fork branches pr1-atomic-pairing / clean-main-checks.
+
+definitions:
+  instance: &instance
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+  setup_mise: &setup_mise
+    name: "Install mise + toolchain (go 1.27.3)"
+    script: |
+      curl -fsSL https://mise.run | sh
+      export PATH="$HOME/.local/bin:$PATH"
+      mise install
+      mise exec -- go version
+      sw_vers
+      uname -m
+
+workflows:
+  check:
+    name: make check (fork only)
+    <<: *instance
+    scripts:
+      - *setup_mise
+      - name: make check
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mise exec -- make check
+
+  e2e:
+    name: make e2e (fork only)
+    <<: *instance
+    scripts:
+      - *setup_mise
+      - name: Install Rex from official stable DMG
+        # Same route as GitHub workflow; no Homebrew cask exists.
+        # CONTRIBUTING mentions Rex Beta — stable is the public build.
+        script: |
+          curl -fsSL -o /tmp/rex.dmg https://blob.superlogical.com/download/rex-app/stable/latest.dmg
+          hdiutil attach /tmp/rex.dmg -nobrowse -mountpoint /tmp/rex-dmg
+          cp -R "/tmp/rex-dmg/Rex.app" /Applications/
+          hdiutil detach /tmp/rex-dmg
+          "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" version
+      - name: make e2e
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mise exec -- make e2e
