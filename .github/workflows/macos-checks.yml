@@ -1,0 +1,40 @@
+# Temporary workflow for Chris's fork only (cmaguire001/rex-tg) — NOT for upstream.
+# Purpose: run rex-tg's real macOS checks (make check + make e2e) on a
+# GitHub-hosted macos-latest runner, since Chris has no Mac.
+# Place at .github/workflows/macos-checks.yml on a fork branch that also
+# contains the PR 1 patch. Trigger manually (workflow_dispatch) or on push
+# to that branch. Delete the branch/workflow after the run; do not include
+# this file in the PR to arrokh/rex-tg.
+name: macos-checks (fork only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [pr1-atomic-pairing]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - name: Toolchain versions
+        run: mise exec -- go version && sw_vers
+      - name: make check
+        run: mise exec -- make check
+  e2e:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - name: Install Rex from official stable DMG
+        run: |
+          curl -fsSL -o /tmp/rex.dmg https://blob.superlogical.com/download/rex-app/stable/latest.dmg
+          hdiutil attach /tmp/rex.dmg -nobrowse -mountpoint /tmp/rex-dmg
+          cp -R "/tmp/rex-dmg/Rex.app" /Applications/
+          hdiutil detach /tmp/rex-dmg
+          "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" version
+      - name: make e2e
+        run: mise exec -- make e2e
