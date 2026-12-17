@@ -74,6 +74,7 @@ func BotCommands() []telegram.BotCommand {
 func (d *daemon) startup(ctx context.Context) error {
 	d.ownerUser = d.kvInt("owner_user_id")
 	d.ownerChat = d.kvInt("owner_chat_id")
+	d.kb.ownerChat.Store(d.ownerChat)
 	if v, ok, _ := d.st.Get(ctx, "paused"); ok && v == "1" {
 		d.paused.Store(true)
 	}

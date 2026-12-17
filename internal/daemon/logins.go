@@ -57,22 +57,44 @@ func (l *miniLogins) load() {
 	}
 }
 
-// add learns a login and keeps the list (under mu).
-func (l *miniLogins) add(login string) {
+// add learns a login and keeps the list (under mu). It reports whether
+// the login is now known. The write is conditional on the buttons' key
+// still being the one this daemon holds: `rex-tg unpair` and /rekey both
+// rotate it, so a request that was in flight across either cannot
+// resurrect the learned logins they forgot.
+func (l *miniLogins) add(login string) bool {
 	login = strings.TrimSpace(login)
-	if login == "" || hasLogin(l.known, login) {
-		return
+	if login == "" {
+		return false
 	}
-	l.known = append(l.known, login)
-	if len(l.known) > maxMiniLogins {
-		l.known = l.known[len(l.known)-maxMiniLogins:]
+	if hasLogin(l.known, login) {
+		return true
 	}
-	if b, err := json.Marshal(l.known); err == nil {
-		if err := l.d.st.Set(context.Background(), miniLoginsKey, string(b)); err != nil {
-			l.d.log.Warn("mini app: keep the login", "err", err)
-		}
+	known := append(append([]string{}, l.known...), login)
+	if len(known) > maxMiniLogins {
+		known = known[len(known)-maxMiniLogins:]
 	}
+	b, err := json.Marshal(known)
+	if err != nil {
+		return false
+	}
+	snap := l.d.kb.snap.Load()
+	if snap == nil {
+		return false
+	}
+	kept, err := l.d.st.UpdateKVIf(context.Background(), kbKeyKV, snap.key,
+		map[string]string{miniLoginsKey: string(b)}, nil)
+	if err != nil {
+		l.d.log.Warn("mini app: keep the login", "err", err)
+		return false
+	}
+	if !kept {
+		l.d.log.Warn("mini app: login not learned; the key was rotated")
+		return false
+	}
+	l.known = known
 	l.d.log.Info("mini app: learned your Tailscale login for the buttons", "logins", len(l.known))
+	return true
 }
 
 // Owner learns a login that the owner's Telegram signature vouches for.
@@ -118,8 +140,8 @@ func (l *miniLogins) KeyLoginOK(key, login string) bool {
 	}
 	l.load()
 	if len(l.known) == 0 {
-		l.add(login) // the first use of the key: the key lives only in the owner's chat
-		return true
+		// The first use of the key: the key lives only in the owner's chat.
+		return l.add(login)
 	}
 	return hasLogin(l.known, login)
 }

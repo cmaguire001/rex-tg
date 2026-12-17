@@ -516,7 +516,48 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 // change that spans several keys is never seen half done, also after a
 // crash. Deletes run first, so a key in both ends with its set value.
 func (s *Store) UpdateKV(ctx context.Context, set map[string]string, deleteKeys []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	_, err := s.updateKV(ctx, "", "", set, deleteKeys, "")
+	return err
+}
+
+// UpdateKVAndRefuseQueued is UpdateKV, and in the same transaction it ends
+// every queued inbound row as refused with the given reason. `rex-tg
+// unpair` uses it: input queued by the old owner must not survive the
+// revocation and type later, not even if the same account pairs again
+// after being secured. One transaction, so a crash cannot leave the owner
+// revoked with the queue still live, or the queue ended with the owner
+// still paired.
+func (s *Store) UpdateKVAndRefuseQueued(ctx context.Context, set map[string]string, deleteKeys []string, reason string) error {
+	_, err := s.updateKV(ctx, "", "", set, deleteKeys, reason)
+	return err
+}
+
+// UpdateKVIf is UpdateKV, but only if condKey still holds condValue when
+// the transaction writes. It reports false, and changes nothing, when the
+// condition no longer holds -- for example because `rex-tg unpair` in
+// another process deleted or rotated the key after the caller checked it.
+// The condition is tested by a write statement first in the transaction,
+// so it takes the write lock before deciding: a concurrent writer either
+// committed already (the condition sees its result) or waits.
+func (s *Store) UpdateKVIf(ctx context.Context, condKey, condValue string, set map[string]string, deleteKeys []string) (bool, error) {
+	return s.updateKV(ctx, condKey, condValue, set, deleteKeys, "")
+}
+
+// refuseQueuedReason, when non-empty, ends every queued inbound row as
+// refused with that reason, inside the same transaction.
+func (s *Store) updateKV(ctx context.Context, condKey, condValue string, set map[string]string, deleteKeys []string, refuseQueuedReason string) (bool, error) {
+	applied := true
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		if condKey != "" {
+			r, err := tx.ExecContext(ctx, `UPDATE kv SET value=value WHERE key=? AND value=?`, condKey, condValue)
+			if err != nil {
+				return fmt.Errorf("store: check %q: %w", condKey, err)
+			}
+			if n, err := r.RowsAffected(); err != nil || n != 1 {
+				applied = false
+				return err
+			}
+		}
 		for _, key := range deleteKeys {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM kv WHERE key=?`, key); err != nil {
 				return fmt.Errorf("store: delete %q: %w", key, err)
@@ -528,6 +569,12 @@ func (s *Store) UpdateKV(ctx context.Context, set map[string]string, deleteKeys 
 				return fmt.Errorf("store: set %q: %w", key, err)
 			}
 		}
+		if refuseQueuedReason != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE inbound SET state='refused', reason=? WHERE state='queued'`, refuseQueuedReason); err != nil {
+				return fmt.Errorf("store: refuse queued inbound: %w", err)
+			}
+		}
 		return nil
 	})
+	return applied, err
 }

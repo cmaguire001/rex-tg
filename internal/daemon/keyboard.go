@@ -82,6 +82,13 @@ type kbSnap struct {
 // is an atomic value.
 type keyboardSource struct {
 	snap atomic.Pointer[kbSnap]
+	// ownerChat is the paired owner's chat, or 0 while nobody is paired.
+	// The buttons carry the Mini App key, so they must never be posted to
+	// another chat: after `rex-tg unpair` and a new pairing, the old
+	// owner's topics are still open, and a keyboard note there would hand
+	// the old account the new key. Atomic because the sender reads it on
+	// its goroutine while pairing writes it on the daemon's.
+	ownerChat atomic.Int64
 }
 
 // miniURLHash is the short hash of the Mini App's address in the keyboard
@@ -149,6 +156,14 @@ func keyboardFor(s *kbSnap, thread int64) *telegram.ReplyKeyboardMarkup {
 // the keyboard. None is edited later.
 func (k *keyboardSource) forPart(p store.Part) *telegram.ReplyKeyboardMarkup {
 	if p.Kind != "notice" || p.Part != 0 {
+		return nil
+	}
+	// The keyboard carries the button key, so it goes only to the paired
+	// owner's chat. A part queued for a topic of a previous owner (still
+	// open after unpair) is sent without buttons rather than with a key
+	// that account must no longer hold. While nobody is paired the owner
+	// chat is 0 and no part matches, so nothing carries the key.
+	if p.ChatID != k.ownerChat.Load() {
 		return nil
 	}
 	if strings.HasPrefix(p.Key, "intro:") || strings.HasPrefix(p.Key, "attach:") || strings.HasPrefix(p.Key, "keyboard:") ||
@@ -221,13 +236,23 @@ func (d *daemon) rekey(ctx context.Context) bool {
 	}
 	key := newKey()
 	// The new key counts only once it is kept: else a restart would bring
-	// the old key back, which /rekey promised to stop.
-	if err := d.st.Set(ctx, kbKeyKV, key); err != nil {
+	// the old key back, which /rekey promised to stop. The write is
+	// conditional on the stored key still being this daemon's: if
+	// `rex-tg unpair` rotated it first, this rekey is stale and must not
+	// write a fresh key (or broadcast it to the old chat) after the
+	// revocation. The learned logins are forgotten in the same
+	// transaction; forget() then drops the in-memory copy.
+	kept, err := d.st.UpdateKVIf(ctx, kbKeyKV, old.key, map[string]string{
+		kbKeyKV: key,
+		kbGenKV: gen,
+	}, []string{miniLoginsKey})
+	if err != nil {
 		d.log.Warn("save the keyboard key", "err", err)
 		return false
 	}
-	if err := d.st.Set(ctx, kbGenKV, gen); err != nil {
-		d.log.Warn("save the key generation", "err", err)
+	if !kept {
+		d.log.Warn("rekey skipped; the key was already rotated")
+		return false
 	}
 	d.kb.snap.Store(&kbSnap{key: key, gen: gen, url: old.url})
 	d.logins.forget() // a new key starts the learned Tailscale logins over
@@ -239,6 +264,12 @@ func (d *daemon) rekey(ctx context.Context) bool {
 // command such as /start may come from one), else the main chat's.
 // threadID is Telegram's message_thread_id.
 func (d *daemon) sayKeys(chatID, threadID int64, html string) {
+	if chatID != d.ownerChat {
+		// Not the paired owner's chat: send the text without buttons,
+		// whose addresses carry the Mini App key.
+		d.say(chatID, threadID, html, nil)
+		return
+	}
 	kb := d.mainKeyboard()
 	if threadID != 0 {
 		if th, ok, err := d.st.ThreadByTopic(d.ctx, chatID, threadID); err == nil && ok && th.Status != store.ThreadClosed {
@@ -261,7 +292,9 @@ func (d *daemon) showKeyboard(ctx context.Context) {
 	d.broadcastKeyboard(ctx)
 }
 
-// broadcastKeyboard posts the note to the main chat and every open topic.
+// broadcastKeyboard posts the note to the main chat and every open topic
+// of the owner's chat. Topics of a previous owner stay open after unpair;
+// they are skipped, because the note's buttons carry the current key.
 // Each topic's note goes through the outbox under "keyboard:<value>": at most
 // once per topic and value, also after a crash. The main chat's note is
 // marked as posted before it is sent, so it is never sent twice; /help shows
@@ -276,7 +309,7 @@ func (d *daemon) broadcastKeyboard(ctx context.Context) {
 		d.log.Warn("keyboard: list topics", "err", err)
 	}
 	for _, th := range threads {
-		if th.Status == store.ThreadClosed {
+		if th.Status == store.ThreadClosed || th.ChatID != d.ownerChat {
 			continue
 		}
 		d.enqueue(store.OutboxItem{

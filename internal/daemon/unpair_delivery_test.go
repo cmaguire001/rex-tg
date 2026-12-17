@@ -125,3 +125,91 @@ func TestTickSchedulesRequiresPairedOwner(t *testing.T) {
 		t.Errorf("schedule queued %d rows while unpaired, want none", len(qs))
 	}
 }
+
+// The common recovery is unpair, secure the Telegram account, then pair
+// the same account again. Input queued before unpair -- possibly by
+// whoever had the account -- must not type then either: unpair ends the
+// queued rows itself, in its transaction.
+func TestUnpairEndsQueuedInputForSameAccountRepair(t *testing.T) {
+	d, th, now := deliveryDaemon(t)
+	queueFrom(t, d, th, 110, 7, now)
+	// A row already delivered is history and stays as it is.
+	if _, err := d.st.InsertInbound(d.ctx, store.Inbound{
+		UpdateID: 111, ChatID: th.ChatID, MessageThreadID: th.MessageThreadID,
+		FromID: 7, Kind: "text", Body: "already typed", ThreadID: th.ID,
+		State: store.InboundDelivered, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.st.Set(d.ctx, "owner_user_id", "7"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.st.Set(d.ctx, "owner_chat_id", "7"); err != nil {
+		t.Fatal(err)
+	}
+	was, err := Unpair(d.ctx, d.st)
+	if err != nil || !was {
+		t.Fatalf("Unpair = %v, %v, want true, nil", was, err)
+	}
+	in, ok, err := d.st.InboundByID(d.ctx, 110)
+	if err != nil || !ok {
+		t.Fatalf("InboundByID(110) = %v, %v", ok, err)
+	}
+	if in.State != store.InboundRefused || in.Reason != "unpaired" {
+		t.Errorf("queued row after unpair: state %q reason %q, want refused/unpaired", in.State, in.Reason)
+	}
+	if got := inboundState(t, d, 111); got != store.InboundDelivered {
+		t.Errorf("delivered row after unpair: state %q, want delivered", got)
+	}
+	// The same account pairs again; the old row still does not type.
+	d.ownerUser = 7
+	d.dirty[th.ID] = true
+	d.pump(now)
+	if got := inboundState(t, d, 110); got != store.InboundRefused {
+		t.Errorf("after same-account re-pair: state %q, want refused", got)
+	}
+	if d.busy[th.ID] {
+		t.Error("pre-unpair row started delivery after same-account re-pair")
+	}
+}
+
+// After unpair and a new pairing, the old owner's topics are still open.
+// A /rekey by the new owner must not post the keyboard note -- whose
+// buttons carry the new key -- into the old chat, and a part queued for
+// an old topic must be sent without buttons.
+func TestRekeyKeyboardNoteSkipsOldOwnerChat(t *testing.T) {
+	d, oldTh, now := deliveryDaemon(t) // topic in chat 7, the old owner
+	conv, err := d.st.UpsertConversation(d.ctx, store.Conversation{Runtime: agents.Pi, NativeID: "c2", FirstSeenAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTh, err := d.st.LinkTopic(d.ctx, 8, 12, conv.ID, "topic", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A new account (8) has paired after the unpair.
+	d.ownerUser, d.ownerChat = 8, 8
+	d.kb.ownerChat.Store(8)
+	if !d.rekey(d.ctx) {
+		t.Fatal("rekey failed")
+	}
+	key := "keyboard:" + d.kb.value()
+	if _, ok, err := d.st.OutboxIDByKey(d.ctx, oldTh.ID, key); err != nil || ok {
+		t.Errorf("keyboard note queued for the old owner's topic: ok %v, err %v, want none", ok, err)
+	}
+	if _, ok, err := d.st.OutboxIDByKey(d.ctx, newTh.ID, key); err != nil || !ok {
+		t.Errorf("keyboard note for the new owner's topic: ok %v, err %v, want queued", ok, err)
+	}
+	// A part for an old topic carries no keyboard; the new owner's does.
+	if kb := d.kb.forPart(store.Part{Kind: "notice", Key: key, ThreadID: oldTh.ID, ChatID: 7}); kb != nil {
+		t.Error("part for the old owner's chat carries a keyboard")
+	}
+	if kb := d.kb.forPart(store.Part{Kind: "notice", Key: key, ThreadID: newTh.ID, ChatID: 8}); kb == nil {
+		t.Error("part for the new owner's chat has no keyboard")
+	}
+	// While nobody is paired, no part carries the key.
+	d.kb.ownerChat.Store(0)
+	if kb := d.kb.forPart(store.Part{Kind: "notice", Key: key, ThreadID: newTh.ID, ChatID: 8}); kb != nil {
+		t.Error("part carries a keyboard while nobody is paired")
+	}
+}

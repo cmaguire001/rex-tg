@@ -27,7 +27,9 @@ func TestPartKeyboard(t *testing.T) {
 		{store.Part{Kind: "notice", Key: "alert:help"}, false},       // not a command answer
 	}
 	k := &keyboardSource{}
+	k.ownerChat.Store(7)
 	for _, c := range cases {
+		c.p.ChatID = 7
 		if got := k.forPart(c.p) != nil; got != c.want {
 			t.Errorf("%+v: keyboard %v, want %v", c.p, got, c.want)
 		}
@@ -65,7 +67,8 @@ func TestKeyboardWebAppURLs(t *testing.T) {
 	key := strings.Repeat("ab", 32)
 	k := &keyboardSource{}
 	k.snap.Store(&kbSnap{key: key, gen: "1", url: "https://mac.example.ts.net/"})
-	kb := k.forPart(store.Part{Kind: "notice", Key: "intro:4", ThreadID: 7})
+	k.ownerChat.Store(7)
+	kb := k.forPart(store.Part{Kind: "notice", Key: "intro:4", ThreadID: 7, ChatID: 7})
 	if len(kb.Keyboard) != 2 || len(kb.Keyboard[0]) != 3 || len(kb.Keyboard[1]) != 3 {
 		t.Fatalf("rows: %+v", kb.Keyboard)
 	}
