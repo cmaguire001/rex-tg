@@ -1,0 +1,38 @@
+# Temporary Codemagic config for Chris's fork only (cmaguire001/rex-tg).
+# NOT for upstream arrokh/rex-tg - never include in a PR.
+definitions:
+  instance: &instance
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+  setup_mise: &setup_mise
+    name: "Install mise + toolchain (go 1.27.3)"
+    script: |
+      curl -fsSL https://mise.run | sh
+      export PATH="$HOME/.local/bin:$PATH"
+      mise install
+      mise exec -- go version
+      sw_vers
+      uname -m
+workflows:
+  check:
+    name: targeted check (fork only)
+    <<: *instance
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: '*-mac-check'
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - *setup_mise
+      - name: targeted tests
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mise exec -- gofmt -l internal cmd
+          mise exec -- go vet ./...
+          mise exec -- go build ./...
+          mise exec -- go test -race -parallel=4 -count=1 ./cmd/rex-tg/ -run 'TestUnpair'
+          mise exec -- go test -race -parallel=4 -count=1 ./internal/store/
+          mise exec -- go test -race -parallel=4 -count=1 ./internal/daemon/ -run 'TestUnpair|TestJoined|TestQueueText|TestPumpRefuses|TestOnPrepared|TestRekey|TestTickSchedules|TestKeyboardParts|TestShowKeyboard'

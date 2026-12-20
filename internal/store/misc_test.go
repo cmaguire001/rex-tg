@@ -198,3 +198,149 @@ func TestJoinInbound(t *testing.T) {
 		t.Fatal("the joined row was inserted twice")
 	}
 }
+
+// A join whose parts were refused before the flush (unpair ends queued
+// rows in its transaction) must not create a fresh queued row: every
+// source update has to match one queued row, or the whole join rolls
+// back, including a part that was still queued.
+func TestJoinInboundRefusedPartsRollBack(t *testing.T) {
+	s := newStore(t)
+	th, _ := topic(t, s, 1)
+	for _, id := range []int64{1, 2} {
+		in := Inbound{UpdateID: id, ChatID: 100, MessageThreadID: 1, FromID: 7, Kind: "text", Body: "part", ThreadID: th.ID, CreatedAt: t0}
+		if ok := must(s.InsertInbound(ctx, in)); !ok {
+			t.Fatalf("update %d not inserted", id)
+		}
+	}
+	// Unpair refuses one part before the buffered join flushes.
+	noErr(t, s.SetInboundState(ctx, 2, InboundRefused, "unpaired", t0))
+	joined := Inbound{UpdateID: -1, ChatID: 100, MessageThreadID: 1, FromID: 7, Kind: "text", Body: "part\n\npart", ThreadID: th.ID, CreatedAt: t0}
+	if ok := must(s.JoinInbound(ctx, joined, []int64{1, 2})); ok {
+		t.Fatal("joined row inserted from a refused part")
+	}
+	if _, ok := must2(s.InboundByID(ctx, -1)); ok {
+		t.Fatal("combined row exists after a rolled-back join")
+	}
+	// The rollback leaves both parts as they were: one still queued,
+	// one refused. Nothing new is eligible to type.
+	q := must(s.QueuedInbound(ctx, th.ID))
+	if len(q) != 1 || q[0].UpdateID != 1 {
+		t.Fatalf("queue = %+v, want only the untouched first part", q)
+	}
+	if in, _ := must2(s.InboundByID(ctx, 2)); in.State != InboundRefused || in.Reason != "unpaired" {
+		t.Fatalf("refused part = %+v, want refused/unpaired", in)
+	}
+	// Both parts refused, as a full unpair sweep leaves them: still no
+	// combined row, and the queue is empty.
+	noErr(t, s.SetInboundState(ctx, 1, InboundRefused, "unpaired", t0))
+	if ok := must(s.JoinInbound(ctx, joined, []int64{1, 2})); ok {
+		t.Fatal("joined row inserted from refused parts")
+	}
+	if q := must(s.QueuedInbound(ctx, th.ID)); len(q) != 0 {
+		t.Fatalf("queue = %+v, want empty", q)
+	}
+}
+
+// Terminal rows stay terminal, and the conditional writes the wait and
+// retry paths use cannot resurrect a row unpair refused between the
+// caller's check and its write.
+func TestInboundTerminalStatesAreFinal(t *testing.T) {
+	s := newStore(t)
+	th, _ := topic(t, s, 1)
+	for id, st := range map[int64]string{
+		1: InboundRefused, 2: InboundExpired, 3: InboundDone,
+		4: InboundDelivered, 5: InboundAcked, 6: InboundUnknown,
+	} {
+		_, err := s.InsertInbound(ctx, Inbound{UpdateID: id, ChatID: 1, FromID: 1, Kind: "text", Body: "b", ThreadID: th.ID, State: st, Reason: "unpaired", CreatedAt: t0})
+		noErr(t, err)
+		if err := s.SetInboundState(ctx, id, InboundQueued, "agent busy, waiting", t0); err == nil {
+			t.Fatalf("%s row requeued", st)
+		}
+		if in, ok, _ := s.InboundByID(ctx, id); !ok || in.State != st || in.Reason != "unpaired" {
+			t.Fatalf("%s row changed: %+v", st, in)
+		}
+		// Rewriting the same state still works.
+		noErr(t, s.SetInboundState(ctx, id, st, "unpaired", t0))
+	}
+	// Live rows still move freely.
+	_, err := s.InsertInbound(ctx, Inbound{UpdateID: 7, ChatID: 1, FromID: 1, Kind: "text", Body: "b", ThreadID: th.ID, State: InboundQueued, CreatedAt: t0})
+	noErr(t, err)
+	noErr(t, s.SetInboundState(ctx, 7, InboundTyping, "", t0))
+	noErr(t, s.SetInboundState(ctx, 7, InboundQueued, "agent busy, waiting", t0))
+	noErr(t, s.SetInboundState(ctx, 7, InboundRefused, "unpaired", t0))
+}
+
+// The wait write is conditional on the row still being queued, and the
+// retry write on it still being typing. Interleaving unpair's refusal
+// between the check and either write leaves nothing eligible.
+func TestSetInboundStateIfGuardsWaitAndRetry(t *testing.T) {
+	s := newStore(t)
+	th, _ := topic(t, s, 1)
+	insert := func(id int64, state string) {
+		_, err := s.InsertInbound(ctx, Inbound{UpdateID: id, ChatID: 1, FromID: 7, Kind: "text", Body: "b", ThreadID: th.ID, State: state, CreatedAt: t0})
+		noErr(t, err)
+	}
+	// Positive controls: wait on a queued row, retry on a typing row.
+	insert(1, InboundQueued)
+	if ok := must(s.SetInboundStateIf(ctx, 1, InboundQueued, "wait-noticed", t0, InboundQueued)); !ok {
+		t.Fatal("wait write on a queued row did not apply")
+	}
+	insert(2, InboundTyping)
+	if ok := must(s.SetInboundStateIf(ctx, 2, InboundQueued, "", t0, InboundTyping)); !ok {
+		t.Fatal("retry write on a typing row did not apply")
+	}
+	// A wait write must not requeue a row that has moved to typing.
+	insert(3, InboundTyping)
+	if ok := must(s.SetInboundStateIf(ctx, 3, InboundQueued, "wait-noticed", t0, InboundQueued)); ok {
+		t.Fatal("wait write applied to a typing row")
+	}
+	// Unpair interleaved: both rows are refused after the caller
+	// checked them, so neither write applies and neither row is queued.
+	for _, id := range []int64{1, 3} {
+		noErr(t, s.SetInboundState(ctx, id, InboundRefused, "unpaired", t0))
+	}
+	if ok := must(s.SetInboundStateIf(ctx, 1, InboundQueued, "wait-noticed", t0, InboundQueued)); ok {
+		t.Fatal("stale wait undid a refusal")
+	}
+	if ok := must(s.SetInboundStateIf(ctx, 3, InboundQueued, "", t0, InboundTyping)); ok {
+		t.Fatal("stale retry undid a refusal")
+	}
+	for _, id := range []int64{1, 3} {
+		if in, _ := must2(s.InboundByID(ctx, id)); in.State != InboundRefused {
+			t.Fatalf("row %d = %+v, want refused", id, in)
+		}
+	}
+}
+
+// Queued input inserts only while the condition (the paired owner)
+// still holds in the store, so a producer finishing after unpair
+// cannot create a fresh queued row after the sweep.
+func TestInsertInboundIf(t *testing.T) {
+	s := newStore(t)
+	th, _ := topic(t, s, 1)
+	in := Inbound{UpdateID: 1, ChatID: 7, FromID: 7, Kind: "text", Body: "b", ThreadID: th.ID, CreatedAt: t0}
+	// No owner stored: nothing inserts.
+	if ok := must(s.InsertInboundIf(ctx, in, "owner_user_id", "7")); ok {
+		t.Fatal("inserted with no owner stored")
+	}
+	noErr(t, s.Set(ctx, "owner_user_id", "7"))
+	if ok := must(s.InsertInboundIf(ctx, in, "owner_user_id", "7")); !ok {
+		t.Fatal("not inserted while the owner matches")
+	}
+	// A repeat is still a repeat.
+	if ok := must(s.InsertInboundIf(ctx, in, "owner_user_id", "7")); ok {
+		t.Fatal("inserted twice")
+	}
+	// A different owner, and then no owner (unpair): nothing inserts.
+	in.UpdateID = 2
+	if ok := must(s.InsertInboundIf(ctx, in, "owner_user_id", "8")); ok {
+		t.Fatal("inserted for a different owner")
+	}
+	noErr(t, s.Delete(ctx, "owner_user_id"))
+	if ok := must(s.InsertInboundIf(ctx, in, "owner_user_id", "7")); ok {
+		t.Fatal("inserted after the owner was deleted")
+	}
+	if _, ok := must2(s.InboundByID(ctx, 2)); ok {
+		t.Fatal("row exists after conditional inserts were refused")
+	}
+}

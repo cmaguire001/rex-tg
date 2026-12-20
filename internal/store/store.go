@@ -520,14 +520,16 @@ func (s *Store) UpdateKV(ctx context.Context, set map[string]string, deleteKeys 
 	return err
 }
 
-// UpdateKVAndRefuseQueued is UpdateKV, and in the same transaction it ends
-// every queued inbound row as refused with the given reason. `rex-tg
-// unpair` uses it: input queued by the old owner must not survive the
-// revocation and type later, not even if the same account pairs again
-// after being secured. One transaction, so a crash cannot leave the owner
-// revoked with the queue still live, or the queue ended with the owner
-// still paired.
-func (s *Store) UpdateKVAndRefuseQueued(ctx context.Context, set map[string]string, deleteKeys []string, reason string) error {
+// UpdateKVAndRefuseLiveInput is UpdateKV, and in the same transaction it
+// ends every live inbound row -- queued or typing -- as refused with the
+// given reason. `rex-tg unpair` uses it: input from the old owner must
+// not survive the revocation and type later, not even if the same
+// account pairs again after being secured. Typing rows count too: one
+// whose typing then fails before anything is pasted would otherwise be
+// written back to queued by the retry path, after the sweep. One
+// transaction, so a crash cannot leave the owner revoked with live
+// input still eligible, or the input ended with the owner still paired.
+func (s *Store) UpdateKVAndRefuseLiveInput(ctx context.Context, set map[string]string, deleteKeys []string, reason string) error {
 	_, err := s.updateKV(ctx, "", "", set, deleteKeys, reason)
 	return err
 }
@@ -543,9 +545,9 @@ func (s *Store) UpdateKVIf(ctx context.Context, condKey, condValue string, set m
 	return s.updateKV(ctx, condKey, condValue, set, deleteKeys, "")
 }
 
-// refuseQueuedReason, when non-empty, ends every queued inbound row as
-// refused with that reason, inside the same transaction.
-func (s *Store) updateKV(ctx context.Context, condKey, condValue string, set map[string]string, deleteKeys []string, refuseQueuedReason string) (bool, error) {
+// refuseLiveReason, when non-empty, ends every queued or typing inbound
+// row as refused with that reason, inside the same transaction.
+func (s *Store) updateKV(ctx context.Context, condKey, condValue string, set map[string]string, deleteKeys []string, refuseLiveReason string) (bool, error) {
 	applied := true
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		if condKey != "" {
@@ -569,9 +571,9 @@ func (s *Store) updateKV(ctx context.Context, condKey, condValue string, set map
 				return fmt.Errorf("store: set %q: %w", key, err)
 			}
 		}
-		if refuseQueuedReason != "" {
-			if _, err := tx.ExecContext(ctx, `UPDATE inbound SET state='refused', reason=? WHERE state='queued'`, refuseQueuedReason); err != nil {
-				return fmt.Errorf("store: refuse queued inbound: %w", err)
+		if refuseLiveReason != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE inbound SET state='refused', reason=? WHERE state IN ('queued','typing')`, refuseLiveReason); err != nil {
+				return fmt.Errorf("store: refuse live inbound: %w", err)
 			}
 		}
 		return nil

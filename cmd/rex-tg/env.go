@@ -46,6 +46,8 @@ type Env struct {
 	TelegramBase string
 	// Runner runs launchctl.
 	Runner install.Runner
+	// Sleep waits between launchctl tries. Nil means time.Sleep.
+	Sleep func(time.Duration)
 	// UID is the user ID for gui/<uid>.
 	UID string
 	// Interactive runs a command attached to the terminal.
@@ -95,6 +97,9 @@ func (e Env) withDefaults() Env {
 		e.Runner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return exec.CommandContext(ctx, name, args...).CombinedOutput()
 		}
+	}
+	if e.Sleep == nil {
+		e.Sleep = time.Sleep
 	}
 	if e.UID == "" {
 		e.UID = strconv.Itoa(os.Getuid())

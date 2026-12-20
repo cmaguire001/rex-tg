@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -255,13 +256,59 @@ func (s *Store) InsertInbound(ctx context.Context, in Inbound) (bool, error) {
 	return insertInbound(ctx, s.db, in)
 }
 
+// InsertInboundIf is InsertInbound, but only if condKey still holds
+// condValue when the insert lands. It reports false, and stores nothing,
+// when the condition no longer holds or the update_id exists. Queued
+// input uses it with the paired owner as the condition: a producer that
+// finishes after `rex-tg unpair` deleted the owner (media transcription,
+// a control-panel send, a text update the old daemon records before it
+// restarts) must not create a fresh queued row after the unpair sweep
+// ended the old owner's input.
+func (s *Store) InsertInboundIf(ctx context.Context, in Inbound, condKey, condValue string) (bool, error) {
+	state := in.State
+	if state == "" {
+		state = InboundQueued
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO inbound(`+inboundCols+`)
+		SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
+		WHERE EXISTS (SELECT 1 FROM kv WHERE key=? AND value=?)`,
+		in.UpdateID, in.ChatID, nullInt(in.MessageThreadID), nullInt(in.TGMessageID), in.FromID,
+		in.Kind, in.Body, nullStr(in.BodyHash), nullInt(in.ThreadID), state, nullStr(in.Reason),
+		toMsNN(in.CreatedAt), toMs(in.DeliveredAt), nullStr(in.AckedEventKey), condKey, condValue)
+	if err != nil {
+		return false, fmt.Errorf("store: insert inbound: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // JoinInbound stores the row of a joined message and marks the queued updates
 // it joins as done, in one transaction, so a crash cannot leave both the
-// joined row and its parts to be typed. It returns false when the joined row
-// exists already.
+// joined row and its parts to be typed. Every part must still be queued:
+// if one was ended first -- unpair refuses queued rows in its transaction,
+// and a buffered join can flush after that, before the daemon restarts --
+// the whole join rolls back and no combined row is created, so refused
+// input cannot come back as a fresh queued prompt. It returns false when
+// the joined row exists already or a part is no longer queued.
 func (s *Store) JoinInbound(ctx context.Context, joined Inbound, parts []int64) (bool, error) {
+	if len(parts) == 0 {
+		return false, fmt.Errorf("store: join inbound: no parts")
+	}
 	var inserted bool
 	err := s.tx(ctx, func(tx *sql.Tx) error {
+		for _, id := range parts {
+			res, err := tx.ExecContext(ctx, `UPDATE inbound SET state='done', reason='joined' WHERE update_id=? AND state='queued'`, id)
+			if err != nil {
+				return fmt.Errorf("store: mark joined inbound: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return errJoinPartNotQueued
+			}
+		}
 		state := joined.State
 		if state == "" {
 			state = InboundQueued
@@ -278,26 +325,60 @@ func (s *Store) JoinInbound(ctx context.Context, joined Inbound, parts []int64) 
 			return err
 		}
 		inserted = n > 0
-		for _, id := range parts {
-			if _, err := tx.ExecContext(ctx, `UPDATE inbound SET state='done', reason='joined' WHERE update_id=? AND state='queued'`, id); err != nil {
-				return fmt.Errorf("store: mark joined inbound: %w", err)
-			}
-		}
 		return nil
 	})
+	if errors.Is(err, errJoinPartNotQueued) {
+		return false, nil
+	}
 	return inserted, err
 }
 
+// errJoinPartNotQueued rolls a join back when a part is no longer queued.
+// It is an expected race outcome (see JoinInbound), not a store failure,
+// so JoinInbound reports it as a plain false.
+var errJoinPartNotQueued = errors.New("store: joined part is not queued")
+
 // SetInboundState changes an update's state and reason. Moving to delivered
-// also records the delivery time.
+// also records the delivery time. A row in a terminal state (delivered,
+// acked, refused, expired, unknown, done) cannot leave it: a writer still
+// running for a revoked owner must not write a row that unpair refused
+// back to queued. Rewriting the same state is allowed.
 func (s *Store) SetInboundState(ctx context.Context, updateID int64, state, reason string, at time.Time) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE inbound SET state=?1, reason=?2,
-		delivered_at = CASE WHEN ?1='delivered' THEN ?3 ELSE delivered_at END WHERE update_id=?4`,
+		delivered_at = CASE WHEN ?1='delivered' THEN ?3 ELSE delivered_at END
+		WHERE update_id=?4 AND (state=?1 OR state IN ('queued','typing'))`,
 		state, nullStr(reason), toMs(at), updateID)
 	if err != nil {
 		return fmt.Errorf("store: set inbound state: %w", err)
 	}
 	return affected(res, fmt.Sprintf("store: inbound %d", updateID))
+}
+
+// SetInboundStateIf is SetInboundState, but only if the row is still in
+// one of the from states when the write lands. It reports false, and
+// changes nothing, when the row has moved on -- for example because
+// unpair refused it after the caller checked it. The wait path uses it
+// with from=queued, so a stale wait cannot undo a refusal, and the
+// typing retry paths use it with from=typing, so a row unpair ended
+// while it was typing cannot be written back to queued.
+func (s *Store) SetInboundStateIf(ctx context.Context, updateID int64, state, reason string, at time.Time, from ...string) (bool, error) {
+	if len(from) == 0 {
+		return false, fmt.Errorf("store: set inbound state if: no from state")
+	}
+	marks := make([]string, len(from))
+	args := []any{state, nullStr(reason), toMs(at), updateID}
+	for i, f := range from {
+		marks[i] = "?"
+		args = append(args, f)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE inbound SET state=?1, reason=?2,
+		delivered_at = CASE WHEN ?1='delivered' THEN ?3 ELSE delivered_at END
+		WHERE update_id=?4 AND state IN (`+strings.Join(marks, ",")+`)`, args...)
+	if err != nil {
+		return false, fmt.Errorf("store: set inbound state: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // SetInboundBody replaces the stored body of an update. It is used for
@@ -381,9 +462,11 @@ func (s *Store) AcknowledgedEcho(ctx context.Context, threadID int64, eventKey s
 	return found, steered, nil
 }
 
-// AckInbound marks an update as confirmed by a transcript line.
+// AckInbound marks a delivered update as confirmed by a transcript line.
+// A row in any other state (for example refused by unpair while it was
+// typing, then typed anyway before the restart) is left as it is.
 func (s *Store) AckInbound(ctx context.Context, updateID int64, eventKey string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE inbound SET state='acked', acked_event_key=? WHERE update_id=?`, nullStr(eventKey), updateID)
+	res, err := s.db.ExecContext(ctx, `UPDATE inbound SET state='acked', acked_event_key=? WHERE update_id=? AND state='delivered'`, nullStr(eventKey), updateID)
 	if err != nil {
 		return fmt.Errorf("store: ack inbound: %w", err)
 	}

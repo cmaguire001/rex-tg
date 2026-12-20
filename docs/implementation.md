@@ -266,7 +266,9 @@ AllOpenAlerts() ([]Alert, error)                       // all topics, for remind
 
 // Incoming updates
 InsertInbound(in Inbound) (bool, error)               // false when update_id exists
+InsertInboundIf(in Inbound, condKey, condValue string) (bool, error) // false when the condition no longer holds
 SetInboundState(updateID int64, state, reason string, at time.Time) error
+SetInboundStateIf(updateID int64, state, reason string, at time.Time, from ...string) (bool, error) // false when the row moved on
 QueuedInbound(threadID int64) ([]Inbound, error)     // state queued, oldest first
 RecoverTyping(at time.Time) ([]Inbound, error)       // at start: typing -> unknown
 DeliveredSince(threadID int64, since time.Time) ([]Inbound, error) // delivered, not yet acked
@@ -597,7 +599,7 @@ The authoritative [CLI command and flag inventory](architecture.md#mac-cli-comma
 - `hook`: never prints and always exits 0. Reads at most 1 MiB of stdin, takes `REX_SESSION` and `REX_BLOCK` from the environment, does nothing when `REX_BLOCK` is empty, and writes the spool file described above.
 - `login`: reads the token (from the terminal with echo off, or stdin with `--token-stdin`), checks it with `getMe`, stores it with `keychain.Set`, then runs `pair`.
 - `pair`: opens the store, calls `daemon.NewPairingCode`, and prints "Send /start <code> to @<bot> within 10 minutes." The running daemon handles the code.
-- `unpair`: asks for confirmation unless `--yes`, calls `daemon.Unpair`, then restarts the launchd daemon and only reports success once that restart is confirmed. With a custom `--config` it warns instead of restarting the default job.
+- `unpair`: asks for confirmation unless `--yes`, calls `daemon.Unpair`, then kickstarts the launchd daemon and only reports success once the old daemon pid is gone from `launchctl print` (bounded poll), so no worker holding the old owner in memory can type after success. With a custom `--config` it warns instead of restarting the default job.
 - `daemon`: logs JSON to `LogDir()/rex-tg.log` through lumberjack (10 MB, 3 backups), plus stderr with `--log-stderr`; reads the token with `keychain.Get`; stops cleanly on SIGINT and SIGTERM.
 - `doctor` checks and prints one line each: the Rex CLI path and `whoami`, the token, `getMe` with `has_topics_enabled`, the pairing, the hooks and files from `install.Inspect`, the launchd agent, the database, the folder modes, and whether a daemon holds the lock.
 - `new`: takes one agent key and uses the current working folder. It finds the Rex session by its configured name or remembered ID, then adds a tab; if missing, it creates that session. `cux` uses the installed `cux` command. Arguments after the agent name are appended unchanged to the configured launch command. A file lock in the state folder serializes it with `/new`, so simultaneous first launches share a session. The daemon discovers the new agent from its hook; `/agents` opens its Telegram topic.

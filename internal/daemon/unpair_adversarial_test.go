@@ -77,7 +77,7 @@ func TestRekeyRacingUnpairNeverResurrects(t *testing.T) {
 
 // Unpair ends queued rows in every topic and of every kind, not only the
 // topic or text rows a narrower fix might reach.
-func TestUnpairEndsQueuedAcrossThreadsAndKinds(t *testing.T) {
+func TestUnpairEndsLiveInputAcrossThreadsAndKinds(t *testing.T) {
 	d, th, now := deliveryDaemon(t)
 	conv, err := d.st.UpsertConversation(d.ctx, store.Conversation{Runtime: agents.Pi, NativeID: "c2", FirstSeenAt: now})
 	if err != nil {
@@ -108,10 +108,12 @@ func TestUnpairEndsQueuedAcrossThreadsAndKinds(t *testing.T) {
 			t.Errorf("row %d: state %q, want refused", id, got)
 		}
 	}
-	// A row mid-typing is not queued; restart recovery marks it unknown
-	// rather than typing it again.
-	if got := inboundState(t, d, 203); got != store.InboundTyping {
-		t.Errorf("typing row: state %q, want typing (recovery handles it)", got)
+	// A row mid-typing is live input too: if typing fails before
+	// anything is pasted, the retry path would write it back to queued
+	// after the sweep, so unpair ends it in the same transaction
+	// rather than leaving it to restart recovery.
+	if got := inboundState(t, d, 203); got != store.InboundRefused {
+		t.Errorf("typing row: state %q, want refused", got)
 	}
 }
 

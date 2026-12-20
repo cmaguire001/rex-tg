@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -193,13 +194,22 @@ func (d *daemon) queueText(threadID, orig, tgMsg int64, text, kind string, act i
 		return false
 	}
 	id := -orig
-	inserted, err := d.st.InsertInbound(d.ctx, d.textRow(th, orig, tgMsg, text, kind))
+	// Conditional on this owner still being paired in the store: an
+	// async producer (media, control panel, schedule) can finish after
+	// unpair ended the old owner's input, while this daemon still
+	// holds that owner in memory. Its row must not be created then.
+	inserted, err := d.st.InsertInboundIf(d.ctx, d.textRow(th, orig, tgMsg, text, kind),
+		"owner_user_id", strconv.FormatInt(d.ownerUser, 10))
 	if err != nil {
 		d.log.Warn("queue text", "err", err)
 		return false
 	}
 	if !inserted {
-		return true
+		// A repeat of a row that is still live or already handled
+		// counts as queued; a row unpair refused, or no row at all
+		// because the owner is gone, does not.
+		in, ok, err := d.st.InboundByID(d.ctx, id)
+		return err == nil && ok && in.State != store.InboundRefused && in.State != store.InboundExpired
 	}
 	if act != inbound.ActText {
 		d.actions[id] = act
@@ -450,7 +460,11 @@ func (d *daemon) onPrepared(e evPrepared) {
 			sendable := d.sendNowEligibleCount(tid)
 			d.waitSendables[e.in.UpdateID] = sendable
 			d.postWaitNotice(th, e.in.UpdateID, text, n, sendable)
-			if err := d.st.SetInboundState(d.ctx, e.in.UpdateID, store.InboundQueued, reasonWaitNoticed, d.now()); err != nil {
+			// Conditional on the row still being queued: stillQueued
+			// above and this write are not one step, and unpair may
+			// have refused the row in between. A stale wait must not
+			// write it back to queued.
+			if _, err := d.st.SetInboundStateIf(d.ctx, e.in.UpdateID, store.InboundQueued, reasonWaitNoticed, d.now(), store.InboundQueued); err != nil {
 				d.log.Warn("waiting: state", "err", err)
 			}
 		}
@@ -553,8 +567,13 @@ func (d *daemon) replyTopic(th store.Thread, tag, html string) {
 // startTyping sets the row to typing and pastes the text and Enter in a
 // worker (flow 4).
 func (d *daemon) startTyping(th store.Thread, in store.Inbound, res prepResult) {
-	if err := d.st.SetInboundState(d.ctx, in.UpdateID, store.InboundTyping, "", d.now()); err != nil {
+	// Conditional on the row still being queued, so a row unpair refused
+	// after the prepare checks is never typed.
+	started, err := d.st.SetInboundStateIf(d.ctx, in.UpdateID, store.InboundTyping, "", d.now(), store.InboundQueued)
+	if err != nil {
 		d.log.Warn("typing: state", "err", err)
+	}
+	if err != nil || !started {
 		delete(d.busy, th.ID)
 		return
 	}
@@ -755,9 +774,17 @@ func (d *daemon) onTyped(e evTyped) {
 			return
 		}
 		// Nothing was typed. The message waits and is checked again; after
-		// a prompt on the screen, not before a second has passed.
-		if err := d.st.SetInboundState(d.ctx, e.in.UpdateID, store.InboundQueued, e.in.Reason, now); err != nil {
+		// a prompt on the screen, not before a second has passed. The
+		// write is conditional on the row still being typing: unpair
+		// ends typing rows too, and a revoked row must not come back
+		// as queued.
+		applied, err := d.st.SetInboundStateIf(d.ctx, e.in.UpdateID, store.InboundQueued, e.in.Reason, now, store.InboundTyping)
+		if err != nil {
 			d.log.Warn("typing: state", "err", err)
+		}
+		if err == nil && !applied {
+			d.forget(e.in.UpdateID)
+			return
 		}
 		if errors.Is(e.err, errPromptBefore) {
 			d.nextPrep[e.thread] = now.Add(max(time.Second, d.timing.Prep))
@@ -776,8 +803,14 @@ func (d *daemon) onTyped(e evTyped) {
 	case errors.Is(e.err, errVimStuck):
 		// Nothing was pasted. The message waits; the next try comes after a
 		// pause, and presses no key while the editor shows the same label.
-		if err := d.st.SetInboundState(d.ctx, e.in.UpdateID, store.InboundQueued, e.in.Reason, now); err != nil {
+		// Conditional on still typing, as above: no requeue after unpair.
+		applied, err := d.st.SetInboundStateIf(d.ctx, e.in.UpdateID, store.InboundQueued, e.in.Reason, now, store.InboundTyping)
+		if err != nil {
 			d.log.Warn("typing: state", "err", err)
+		}
+		if err == nil && !applied {
+			d.forget(e.in.UpdateID)
+			return
 		}
 		d.nextPrep[e.thread] = now.Add(d.timing.VimRetry)
 		if !d.vimNoticed[e.in.UpdateID] {

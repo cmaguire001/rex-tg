@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"rex-tg/internal/daemon"
 	"rex-tg/internal/install"
@@ -20,7 +22,8 @@ import (
 //
 // The revocation is stored in the database, but a running daemon keeps the
 // old owner in memory until it restarts, so the command restarts the
-// launchd job and only claims success once that restart is confirmed. If
+// launchd job and only claims success once the old daemon process has
+// actually exited (its workers hold the old owner in memory). If
 // the restart cannot be confirmed it warns on stderr that the revocation
 // is not yet in effect and exits non-zero: reporting success there would
 // leave the old account in control while the user believes otherwise.
@@ -79,11 +82,18 @@ func unpairCmd(ctx context.Context, args []string, env Env) int {
 	customConfig := *cfgPath != "" && !sameConfigPath(*cfgPath, env.defaultConfigPath())
 	if customConfig {
 		why = "--config was given and the launchd job runs the default config, so this command cannot restart that config's daemon"
-	} else if _, err := env.Runner(ctx, "launchctl", "print", target); err == nil {
-		if _, err := env.Runner(ctx, "launchctl", "kickstart", "-k", target); err == nil {
+	} else if out, err := env.Runner(ctx, "launchctl", "print", target); err == nil {
+		oldPID, running, readable := parseLaunchd(out)
+		if _, err := env.Runner(ctx, "launchctl", "kickstart", "-k", target); err != nil {
+			why = "launchctl kickstart failed"
+		} else if !readable {
+			// Without a readable state/pid before the restart there
+			// is no baseline to confirm the old process exited.
+			why = "could not read the daemon state from launchctl print"
+		} else if env.confirmOldDaemonGone(ctx, target, oldPID, running) {
 			restarted = true
 		} else {
-			why = "launchctl kickstart failed"
+			why = fmt.Sprintf("the old daemon process (pid %s) did not exit", oldPID)
 		}
 	}
 	switch {
@@ -113,6 +123,68 @@ func unpairCmd(ctx context.Context, args []string, env Env) int {
 	}
 	fmt.Fprintln(env.Stdout, "Run `rex-tg pair` to pair a new account.")
 	return 0
+}
+
+// parseLaunchd reads the state and pid fields of `launchctl print`
+// output. readable is false when the output is missing or malformed:
+// no state line, a running state without a numeric pid, or a pid on a
+// not-running job. Malformed output must never read as "the old
+// daemon exited".
+func parseLaunchd(out []byte) (pid string, running, readable bool) {
+	state := ""
+	for line := range strings.SplitSeq(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "state = "); ok && state == "" {
+			state = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(line, "pid = "); ok && pid == "" {
+			pid = strings.TrimSpace(v)
+		}
+	}
+	switch state {
+	case "running":
+		if n, err := strconv.Atoi(pid); err != nil || n <= 0 {
+			return "", false, false
+		}
+		return pid, true, true
+	case "not running":
+		if pid != "" {
+			return "", false, false
+		}
+		return "", false, true
+	}
+	return "", false, false
+}
+
+// confirmOldDaemonGone waits until the daemon process that held the
+// old owner in memory has exited. kickstart returning does not prove
+// that: a typing worker in the old process could still paste after
+// unpair reports success. The old pid disappearing (or being replaced)
+// is the confirmation; install/reload.go polls the same field. A job
+// that was not running has no old worker to wait for. A failed poll
+// confirms nothing, so it keeps waiting and eventually fails closed
+// rather than claiming success on an error.
+func (env Env) confirmOldDaemonGone(ctx context.Context, target, oldPID string, wasRunning bool) bool {
+	if !wasRunning {
+		return true
+	}
+	for range 100 {
+		if ctx.Err() != nil {
+			return false
+		}
+		env.Sleep(100 * time.Millisecond)
+		out, err := env.Runner(ctx, "launchctl", "print", target)
+		if err != nil {
+			continue
+		}
+		// Only an explicit not-running state or a different valid
+		// pid confirms the old process exited; malformed output
+		// confirms nothing.
+		if pid, running, readable := parseLaunchd(out); readable && (!running || pid != oldPID) {
+			return true
+		}
+	}
+	return false
 }
 
 // sameConfigPath reports whether two config paths name the same location,

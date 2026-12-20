@@ -36,9 +36,9 @@ var pairingKeys = []string{"pairing_code_hash", "pairing_expires_at", "pairing_a
 
 // Unpair revokes the paired owner, for `rex-tg unpair` on the Mac. It
 // clears the owner and any pairing state, forgets the learned Mini App
-// logins, clears legacy scheduled messages, ends every queued inbound row
-// (input queued before unpair must not type afterwards, not even if the
-// same account pairs again once secured), and makes a new
+// logins, clears legacy scheduled messages, ends every live inbound row,
+// queued or typing (input from before unpair must not type afterwards,
+// not even if the same account pairs again once secured), and makes a new
 // keyboard-button key (the old buttons, which live in the old owner's
 // chat, stop working, and their key cannot teach a new login), all in one
 // transaction. It reports whether an owner was paired.
@@ -74,7 +74,7 @@ func Unpair(ctx context.Context, st *store.Store) (bool, error) {
 	}
 	deleteKeys := append([]string{"owner_user_id", "owner_chat_id", miniLoginsKey, keyboardKey}, pairingKeys...)
 	deleteKeys = append(deleteKeys, schedKeys...)
-	if err := st.UpdateKVAndRefuseQueued(ctx, map[string]string{
+	if err := st.UpdateKVAndRefuseLiveInput(ctx, map[string]string{
 		kbKeyKV: newKey(),
 		kbGenKV: strconv.Itoa(nextGen),
 	}, deleteKeys, "unpaired"); err != nil {

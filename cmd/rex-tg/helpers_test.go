@@ -77,6 +77,9 @@ func (r *runnerLog) run(_ context.Context, name string, args ...string) ([]byte,
 	if r.fail != nil && r.fail(call) {
 		return []byte("not loaded"), fmt.Errorf("exit status 113")
 	}
+	if strings.HasPrefix(call, "launchctl print") {
+		return []byte("local.rex-tg = {\n\tstate = not running\n}\n"), nil
+	}
 	return nil, nil
 }
 

@@ -69,7 +69,17 @@ func (d *daemon) record(u telegram.Update, m *telegram.Message, kind, body strin
 	if kind == "text" {
 		in.BodyHash = inbound.Hash(body)
 	}
-	ok, err := d.st.InsertInbound(d.ctx, in)
+	// Queued text is conditional on the sender still being the paired
+	// owner in the store, for the same reason as queueText: this
+	// daemon can record an old owner's update after unpair, before
+	// the restart. Done-state records are dedupe history and always
+	// store.
+	var ok bool
+	if state == store.InboundQueued {
+		ok, err = d.st.InsertInboundIf(d.ctx, in, "owner_user_id", strconv.FormatInt(m.From.ID, 10))
+	} else {
+		ok, err = d.st.InsertInbound(d.ctx, in)
+	}
 	if err != nil {
 		return false, fmt.Errorf("store update %d: %w", u.UpdateID, err)
 	}
