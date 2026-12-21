@@ -111,8 +111,8 @@ func (d *daemon) startup(ctx context.Context) error {
 	if err := d.getMe(ctx); err != nil {
 		return err
 	}
+	d.initKeyboard(ctx) // owner and key from one snapshot; also refreshes the cached owner
 	d.setCommands(ctx, d.tg)
-	d.initKeyboard(ctx) // the key, and whether the buttons open the Mini App
 	d.showKeyboard(ctx)
 
 	threads, err := d.st.Threads(ctx)

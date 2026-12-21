@@ -193,6 +193,13 @@ func (d *daemon) queueText(threadID, orig, tgMsg int64, text, kind string, act i
 	if err != nil || th.Status == store.ThreadClosed {
 		return false
 	}
+	// The destination must be a topic of the paired owner's chat. Topics
+	// of a previous owner stay open after unpair; queueing the new
+	// owner's text there would also copy it to the revoked chat (the
+	// annot/template sent notes), so every producer is refused here.
+	if th.ChatID != d.ownerChat {
+		return false
+	}
 	id := -orig
 	// Conditional on this owner still being paired in the store: an
 	// async producer (media, control panel, schedule) can finish after

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,6 +85,27 @@ func (d *daemon) annotateCommand(chat, topic int64) {
 	d.say(chat, topic, "Open Annotate for this topic.", markup)
 }
 
+// storedOwnerChat is the paired owner's chat from the store, or 0 while
+// nobody is paired. Launch and the picker run on any goroutine, so they
+// read the store rather than the core's cached owner.
+func (d *daemon) storedOwnerChat(ctx context.Context) int64 {
+	v, ok, err := d.st.Get(ctx, "owner_chat_id")
+	if err != nil || !ok {
+		return 0
+	}
+	n, _ := strconv.ParseInt(v, 10, 64)
+	return n
+}
+
+// ownerTopic reports whether th is a topic of the paired owner's chat.
+// Topics of a previous owner stay open after unpair; they are never a
+// destination for the new owner's pages, notes, or templates, because
+// the sent-note copy would go to the revoked chat.
+func (d *daemon) ownerTopic(ctx context.Context, th store.Thread) bool {
+	chat := d.storedOwnerChat(ctx)
+	return chat != 0 && th.ChatID == chat
+}
+
 // Launch returns the page that a keyboard button opens (any goroutine). It
 // sends nothing to the chat.
 func (d *daemon) LaunchAnnotateExact(ctx context.Context, thread, conv int64) (miniapp.LaunchResult, error) {
@@ -94,7 +116,7 @@ func (d *daemon) LaunchAnnotateExact(ctx context.Context, thread, conv int64) (m
 	if err != nil {
 		return miniapp.LaunchResult{}, err
 	}
-	if !ok {
+	if !ok || !d.ownerTopic(ctx, th) {
 		return miniapp.LaunchResult{}, miniapp.ErrStaleAnnotateBinding
 	}
 	return d.annotatePage(th, session), nil
@@ -147,7 +169,10 @@ func (d *daemon) Launch(ctx context.Context, view string, thread int64) miniapp.
 	}
 	var th store.Thread
 	if thread != 0 {
-		if t, err := d.st.Thread(ctx, thread); err == nil && t.Status != store.ThreadClosed {
+		// Only the paired owner's topics are destinations: a direct
+		// thread id for a previous owner's topic falls back to the
+		// picker, which lists only the owner's topics.
+		if t, err := d.st.Thread(ctx, thread); err == nil && t.Status != store.ThreadClosed && d.ownerTopic(ctx, t) {
 			th = t
 		}
 	}
@@ -250,15 +275,21 @@ func topicShownName(th store.Thread) string {
 	return format.Redact(strings.TrimPrefix(th.Name, offlineMark))
 }
 
-// pickTopic lists the topics to pick from, live ones first.
+// pickTopic lists the paired owner's topics to pick from, live ones
+// first. A previous owner's topics stay open after unpair; offering one
+// would let the new owner's notes or template copy to the revoked chat.
 func (d *daemon) pickTopic(ctx context.Context) miniapp.LaunchResult {
 	ths, err := d.st.Threads(ctx, store.ThreadLive, store.ThreadOffline)
-	if err != nil || len(ths) == 0 {
-		return miniapp.LaunchResult{Error: "There is no topic yet. Open an agent first."}
-	}
+	chat := d.storedOwnerChat(ctx)
 	pick := make([]miniapp.TopicPick, 0, len(ths))
 	for _, th := range ths {
+		if chat == 0 || th.ChatID != chat {
+			continue
+		}
 		pick = append(pick, miniapp.TopicPick{Thread: th.ID, Name: topicShownName(th), Live: th.Status == store.ThreadLive})
+	}
+	if err != nil || len(pick) == 0 {
+		return miniapp.LaunchResult{Error: "There is no topic yet. Open an agent first."}
 	}
 	slices.SortStableFunc(pick, func(a, b miniapp.TopicPick) int {
 		switch {
@@ -506,7 +537,7 @@ func (d *daemon) SaveDraft(ctx context.Context, thread, conv int64, text string)
 		return "", errors.New("no text")
 	}
 	th, err := d.st.Thread(ctx, thread)
-	if err != nil || th.Status == store.ThreadClosed {
+	if err != nil || th.Status == store.ThreadClosed || !d.ownerTopic(ctx, th) {
 		return "", errors.New("no such topic")
 	}
 	if conv <= 0 || th.CurrentConversationID != conv {
@@ -675,6 +706,9 @@ func (d *daemon) webAppData(u telegram.Update, m *telegram.Message) {
 // another agent's topic. Notes sent from the main chat (where the buttons
 // ask which topic) are fine.
 func (d *daemon) annotWrongPlace(m *telegram.Message, th store.Thread, dr annotDraft) string {
+	if th.ChatID != d.ownerChat {
+		return "✍️ Not sent: this topic belongs to a previous paired account. Open ✍️ Annotate from one of your own topics."
+	}
 	if dr.Conv <= 0 || th.CurrentConversationID != dr.Conv {
 		return "✍️ Not sent: the agent in " + format.Escape(topicShownName(th)) + " is in another session now. Open ✍️ Annotate again; it shows the new session."
 	}
@@ -687,8 +721,12 @@ func (d *daemon) annotWrongPlace(m *telegram.Message, th store.Thread, dr annotD
 }
 
 // annotSent posts the silent note that the notes went to the agent, once per
-// draft.
+// draft. The note copies the text into the topic, so it goes only to a
+// topic of the paired owner's chat, never to a previous owner's.
 func (d *daemon) annotSent(thread int64, draft, text string) {
+	if th, err := d.st.Thread(d.ctx, thread); err != nil || th.ChatID != d.ownerChat {
+		return
+	}
 	d.enqueue(store.OutboxItem{
 		ThreadID: thread, Key: "annot:" + draft, Kind: "notice", Silent: true,
 		Parts: []store.PartContent{{Content: annotSentNote(text), Format: store.FormatHTML}},

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // database/sql driver "sqlite"
@@ -482,6 +483,37 @@ func (s *Store) Get(ctx context.Context, key string) (string, bool, error) {
 		return "", false, fmt.Errorf("store: get %q: %w", key, err)
 	}
 	return v, true, nil
+}
+
+// GetMany returns the values of several small keys from one query, so
+// they are one consistent snapshot: a concurrent transaction that changes
+// several of them (unpair revoking the owner and rotating the keyboard
+// key) is seen either wholly before or wholly after, never mixed. Keys
+// that are not set are absent from the map.
+func (s *Store) GetMany(ctx context.Context, keys ...string) (map[string]string, error) {
+	out := make(map[string]string, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	marks := make([]string, len(keys))
+	args := make([]any, len(keys))
+	for i, k := range keys {
+		marks[i] = "?"
+		args[i] = k
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM kv WHERE key IN (`+strings.Join(marks, ",")+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: get many: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, fmt.Errorf("store: get many: %w", err)
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
 }
 
 // Set stores a small value.

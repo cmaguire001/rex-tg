@@ -178,30 +178,107 @@ func (d *daemon) mainKeyboard() *telegram.ReplyKeyboardMarkup {
 	return keyboardFor(d.kb.snap.Load(), 0)
 }
 
+// ownerKeyboard is one consistent snapshot of who is paired and which
+// keyboard key is current.
+type ownerKeyboard struct {
+	ownerUser, ownerChat int64
+	key, gen             string
+	keyOK                bool // kb_key is present (it may still be corrupt)
+}
+
+// ownerKeyboardSnapshot reads the owner and the keyboard credentials in
+// one query. Startup caches the owner early, then recovery and Telegram
+// calls run before the keyboard is shown; reading the key alone at that
+// point could combine the cached old chat with a key that a concurrent
+// `rex-tg unpair` just rotated, and hand the revoked chat the new key.
+func (d *daemon) ownerKeyboardSnapshot(ctx context.Context) (ownerKeyboard, error) {
+	kv, err := d.st.GetMany(ctx, "owner_user_id", "owner_chat_id", kbKeyKV, kbGenKV)
+	if err != nil {
+		return ownerKeyboard{}, err
+	}
+	snap := ownerKeyboard{key: kv[kbKeyKV], gen: kv[kbGenKV]}
+	_, snap.keyOK = kv[kbKeyKV]
+	snap.ownerUser, _ = strconv.ParseInt(kv["owner_user_id"], 10, 64)
+	snap.ownerChat, _ = strconv.ParseInt(kv["owner_chat_id"], 10, 64)
+	return snap, nil
+}
+
 // initKeyboard loads the key, or makes one, and decides whether the buttons
 // open the Mini App. It runs at the start, before showKeyboard and before the
 // Mini App's server starts, so the first broadcast already carries web_app
 // buttons when the Mini App is set up (the server comes up a moment later).
+// The owner is re-read with the key, from one snapshot: an unpair that
+// committed during startup recovery must clear the cached owner here,
+// not leave showKeyboard addressing the revoked chat with the rotated key.
 func (d *daemon) initKeyboard(ctx context.Context) {
-	key, ok, _ := d.st.Get(ctx, kbKeyKV)
-	gen, _, _ := d.st.Get(ctx, kbGenKV)
-	if gen == "" {
-		gen = "1"
+	snap, err := d.ownerKeyboardSnapshot(ctx)
+	if err != nil {
+		d.log.Warn("load the keyboard key", "err", err)
+		return
 	}
-	if !ok || len(key) != 64 {
-		key = newKey()
-		if err := d.st.Set(ctx, kbKeyKV, key); err != nil {
-			d.log.Warn("save the keyboard key", "err", err)
+	d.applyKeyboardSnapshot(ctx, snap)
+}
+
+// applyKeyboardSnapshot installs one owner/keyboard snapshot, making a
+// first key when there is none. The make is conditional: if unpair
+// rotated the key (or a first key landed) after the snapshot, the write
+// is refused and the snapshot is re-read, so startup never overwrites a
+// rotation with a key of its own.
+func (d *daemon) applyKeyboardSnapshot(ctx context.Context, snap ownerKeyboard) {
+	for range 4 {
+		gen := snap.gen
+		if gen == "" {
+			gen = "1"
 		}
+		key := snap.key
+		if !snap.keyOK || len(key) != 64 {
+			key = newKey()
+			var kept bool
+			var err error
+			if snap.keyOK {
+				// A corrupt stored key: replace it only if it is
+				// still the value the snapshot saw.
+				kept, err = d.st.UpdateKVIf(ctx, kbKeyKV, snap.key,
+					map[string]string{kbKeyKV: key, kbGenKV: gen}, nil)
+			} else {
+				kept, err = d.st.InsertKey(ctx, kbKeyKV, key)
+				if err == nil && kept {
+					// The generation is written only if still
+					// absent, so a concurrent rotation's
+					// generation is not reverted.
+					_, err = d.st.InsertKey(ctx, kbGenKV, gen)
+				}
+			}
+			if err != nil {
+				d.log.Warn("save the keyboard key", "err", err)
+				return
+			}
+			if !kept {
+				fresh, err := d.ownerKeyboardSnapshot(ctx)
+				if err != nil {
+					d.log.Warn("load the keyboard key", "err", err)
+					return
+				}
+				snap = fresh
+				continue
+			}
+		} else if snap.gen == "" {
+			// Keep the stored generation label present, without
+			// reverting a rotation that landed after the snapshot.
+			if _, err := d.st.InsertKey(ctx, kbGenKV, gen); err != nil {
+				d.log.Warn("save the key generation", "err", err)
+			}
+		}
+		d.ownerUser, d.ownerChat = snap.ownerUser, snap.ownerChat
+		d.kb.ownerChat.Store(snap.ownerChat)
+		s := &kbSnap{key: key, gen: gen}
+		if d.miniAppOn() && len(d.miniSecret) > 0 {
+			s.url = strings.TrimSpace(d.cfg.MiniApp.URL)
+		}
+		d.kb.snap.Store(s)
+		return
 	}
-	if err := d.st.Set(ctx, kbGenKV, gen); err != nil {
-		d.log.Warn("save the key generation", "err", err)
-	}
-	s := &kbSnap{key: key, gen: gen}
-	if d.miniAppOn() && len(d.miniSecret) > 0 {
-		s.url = strings.TrimSpace(d.cfg.MiniApp.URL)
-	}
-	d.kb.snap.Store(s)
+	d.log.Warn("save the keyboard key: the key kept changing during startup")
 }
 
 // newKey makes a key: 32 random bytes as hex.

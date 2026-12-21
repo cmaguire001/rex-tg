@@ -23,7 +23,8 @@ import (
 // The revocation is stored in the database, but a running daemon keeps the
 // old owner in memory until it restarts, so the command restarts the
 // launchd job and only claims success once the old daemon process has
-// actually exited (its workers hold the old owner in memory). If
+// actually exited and no foreground daemon still holds the instance
+// lock (its workers hold the old owner in memory). If
 // the restart cannot be confirmed it warns on stderr that the revocation
 // is not yet in effect and exits non-zero: reporting success there would
 // leave the old account in control while the user believes otherwise.
@@ -82,6 +83,9 @@ func unpairCmd(ctx context.Context, args []string, env Env) int {
 	customConfig := *cfgPath != "" && !sameConfigPath(*cfgPath, env.defaultConfigPath())
 	if customConfig {
 		why = "--config was given and the launchd job runs the default config, so this command cannot restart that config's daemon"
+		if held, pid, err := lockHolder(cfg.LockPath()); err == nil && held {
+			why += "; " + lockHolderWhy(pid)
+		}
 	} else if out, err := env.Runner(ctx, "launchctl", "print", target); err == nil {
 		oldPID, running, readable := parseLaunchd(out)
 		if _, err := env.Runner(ctx, "launchctl", "kickstart", "-k", target); err != nil {
@@ -90,11 +94,13 @@ func unpairCmd(ctx context.Context, args []string, env Env) int {
 			// Without a readable state/pid before the restart there
 			// is no baseline to confirm the old process exited.
 			why = "could not read the daemon state from launchctl print"
-		} else if env.confirmOldDaemonGone(ctx, target, oldPID, running) {
+		} else if ok, confirmWhy := env.confirmRestart(ctx, target, oldPID, running, cfg.LockPath()); ok {
 			restarted = true
 		} else {
-			why = fmt.Sprintf("the old daemon process (pid %s) did not exit", oldPID)
+			why = confirmWhy
 		}
+	} else if held, pid, err := lockHolder(cfg.LockPath()); err == nil && held {
+		why += "; " + lockHolderWhy(pid)
 	}
 	switch {
 	case wasPaired && restarted:
@@ -156,35 +162,65 @@ func parseLaunchd(out []byte) (pid string, running, readable bool) {
 	return "", false, false
 }
 
-// confirmOldDaemonGone waits until the daemon process that held the
-// old owner in memory has exited. kickstart returning does not prove
-// that: a typing worker in the old process could still paste after
-// unpair reports success. The old pid disappearing (or being replaced)
-// is the confirmation; install/reload.go polls the same field. A job
-// that was not running has no old worker to wait for. A failed poll
-// confirms nothing, so it keeps waiting and eventually fails closed
-// rather than claiming success on an error.
-func (env Env) confirmOldDaemonGone(ctx context.Context, target, oldPID string, wasRunning bool) bool {
-	if !wasRunning {
-		return true
+// lockHolderWhy names a lock holder for the warning. The pid is the one
+// the holder wrote; a malformed one is not repeated as fact.
+func lockHolderWhy(pid string) string {
+	if n, err := strconv.Atoi(pid); err == nil && n > 0 {
+		return fmt.Sprintf("a foreground daemon (pid %s) still holds the instance lock", pid)
 	}
-	for range 100 {
-		if ctx.Err() != nil {
-			return false
+	return "a daemon still holds the instance lock"
+}
+
+// confirmRestart waits until no daemon that held the old owner in memory
+// can still be running. kickstart returning does not prove that: a typing
+// worker in the old process could still paste after unpair reports
+// success. Two facts together confirm it:
+//
+//   - the launchd job's old pid is gone or replaced (install/reload.go
+//     polls the same field), and
+//   - this config's instance lock is free, or held by the job's new pid.
+//
+// The lock check matters when the job was inactive: a foreground daemon
+// can hold the lock with the cached old owner while kickstart succeeds
+// and the process it launches then fails with ErrAlreadyRunning. The
+// lock file's pid alone proves nothing (it may be stale); it counts only
+// while the flock is actually held, compared against the job's pid from
+// the same poll. A failed or malformed poll confirms nothing, so it
+// keeps waiting and eventually fails closed.
+func (env Env) confirmRestart(ctx context.Context, target, oldPID string, wasRunning bool, lockPath string) (bool, string) {
+	curPID, curRunning, curReadable := oldPID, wasRunning, true
+	held, holder := false, ""
+	for i := 0; ; i++ {
+		launchdOK := !wasRunning || (curReadable && (!curRunning || curPID != oldPID))
+		var lockErr error
+		held, holder, lockErr = lockHolder(lockPath)
+		// curPID is numeric whenever curRunning came from parseLaunchd.
+		lockOK := lockErr == nil && (!held ||
+			(curReadable && curRunning && holder == curPID && holder != oldPID))
+		if launchdOK && lockOK {
+			return true, ""
+		}
+		if i >= 100 || ctx.Err() != nil {
+			break
 		}
 		env.Sleep(100 * time.Millisecond)
 		out, err := env.Runner(ctx, "launchctl", "print", target)
 		if err != nil {
+			curReadable = false
 			continue
 		}
 		// Only an explicit not-running state or a different valid
 		// pid confirms the old process exited; malformed output
 		// confirms nothing.
-		if pid, running, readable := parseLaunchd(out); readable && (!running || pid != oldPID) {
-			return true
-		}
+		curPID, curRunning, curReadable = parseLaunchd(out)
 	}
-	return false
+	if held {
+		return false, lockHolderWhy(holder)
+	}
+	if wasRunning {
+		return false, fmt.Sprintf("the old daemon process (pid %s) did not exit", oldPID)
+	}
+	return false, "could not confirm that no daemon holds the old owner in memory"
 }
 
 // sameConfigPath reports whether two config paths name the same location,

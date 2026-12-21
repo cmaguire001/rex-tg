@@ -35,3 +35,18 @@ func TestUpdateKVIf(t *testing.T) {
 		t.Fatal("stale condition was applied after the key was rotated")
 	}
 }
+
+// GetMany reads several keys as one snapshot; missing keys are absent.
+func TestGetMany(t *testing.T) {
+	s := newStore(t)
+	noErr(t, s.Set(ctx, "a", "1"))
+	noErr(t, s.Set(ctx, "b", "2"))
+	got, err := s.GetMany(ctx, "a", "b", "missing")
+	noErr(t, err)
+	if len(got) != 2 || got["a"] != "1" || got["b"] != "2" {
+		t.Fatalf("GetMany = %v", got)
+	}
+	if got, err := s.GetMany(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("GetMany() = %v, %v", got, err)
+	}
+}
