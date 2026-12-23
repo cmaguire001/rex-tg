@@ -17,6 +17,7 @@ type targetRex struct {
 	process      func()
 	capture      func()
 	paste        func()
+	screen       string
 	pastes, keys int
 }
 
@@ -29,6 +30,9 @@ func (r *targetRex) Process(context.Context, string, string) (rex.Process, error
 func (r *targetRex) Capture(context.Context, string, string) (string, error) {
 	if r.capture != nil {
 		r.capture()
+	}
+	if r.screen != "" {
+		return r.screen, nil
 	}
 	return "Working…\n> ", nil
 }
@@ -81,7 +85,7 @@ func TestDeliveryBindingIsRecheckedAfterExternalCalls(t *testing.T) {
 				case "paste":
 					r.paste = mutate
 				}
-				err := f.d.typeInto(f.d.ctx, f.th.ID, f.pane, "do the old task", 0, "enter", false, false, true)
+				err := f.d.typeInto(f.d.ctx, f.th.ID, 0, f.pane, "do the old task", 0, "enter", false, false, true)
 				want := errTargetBefore
 				wantPastes := 0
 				if at == "paste" {
@@ -98,12 +102,12 @@ func TestDeliveryBindingIsRecheckedAfterExternalCalls(t *testing.T) {
 func TestDeliveryBindingAllowsTheUnchangedTarget(t *testing.T) {
 	f := newRenameFixture(t, false, false)
 	f.d.rx = &targetRex{pane: f.pane}
-	if err := f.d.deliveryCheck(f.d.ctx, f.th.ID, f.pane); err != nil {
+	if err := f.d.deliveryCheck(f.d.ctx, f.th.ID, 0, f.pane); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(f.d.ctx)
 	cancel()
-	if err := f.d.deliveryCheck(ctx, f.th.ID, f.pane); !errors.Is(err, errTargetBefore) {
+	if err := f.d.deliveryCheck(ctx, f.th.ID, 0, f.pane); !errors.Is(err, errTargetBefore) {
 		t.Fatalf("cancelled check = %v", err)
 	}
 }
