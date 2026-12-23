@@ -205,22 +205,34 @@ func sameBinary(a, b string) bool {
 
 // lockHeld tries a non-blocking flock and releases it at once.
 func lockHeld(path string) (bool, error) {
+	held, _, err := lockHolder(path)
+	return held, err
+}
+
+// lockHolder probes the daemon instance lock without taking it for long:
+// a non-blocking flock that succeeds is released at once and reports no
+// holder, whatever stale pid the file contains. When the flock is held,
+// the pid the holder wrote is returned for comparison with the launchd
+// pid; it is never trusted on its own, only together with the held lock.
+func lockHolder(path string) (held bool, pid string, err error) {
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return false, "", nil
 	}
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	defer f.Close()
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return true, nil
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			b := make([]byte, 64)
+			n, _ := f.ReadAt(b, 0)
+			return true, strings.TrimSpace(string(b[:n])), nil
 		}
-		return false, err
+		return false, "", err
 	}
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return false, nil
+	return false, "", nil
 }
 
 // unknownTypesLines reports unknown transcript line types that the daemon

@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // database/sql driver "sqlite"
@@ -485,6 +486,37 @@ func (s *Store) Get(ctx context.Context, key string) (string, bool, error) {
 	return v, true, nil
 }
 
+// GetMany returns the values of several small keys from one query, so
+// they are one consistent snapshot: a concurrent transaction that changes
+// several of them (unpair revoking the owner and rotating the keyboard
+// key) is seen either wholly before or wholly after, never mixed. Keys
+// that are not set are absent from the map.
+func (s *Store) GetMany(ctx context.Context, keys ...string) (map[string]string, error) {
+	out := make(map[string]string, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	marks := make([]string, len(keys))
+	args := make([]any, len(keys))
+	for i, k := range keys {
+		marks[i] = "?"
+		args[i] = k
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM kv WHERE key IN (`+strings.Join(marks, ",")+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: get many: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, fmt.Errorf("store: get many: %w", err)
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
 // Set stores a small value.
 func (s *Store) Set(ctx context.Context, key, value string) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO kv(key,value) VALUES(?,?)
@@ -517,7 +549,50 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 // change that spans several keys is never seen half done, also after a
 // crash. Deletes run first, so a key in both ends with its set value.
 func (s *Store) UpdateKV(ctx context.Context, set map[string]string, deleteKeys []string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	_, err := s.updateKV(ctx, "", "", set, deleteKeys, "")
+	return err
+}
+
+// UpdateKVAndRefuseLiveInput is UpdateKV, and in the same transaction it
+// ends every live inbound row -- queued or typing -- as refused with the
+// given reason. `rex-tg unpair` uses it: input from the old owner must
+// not survive the revocation and type later, not even if the same
+// account pairs again after being secured. Typing rows count too: one
+// whose typing then fails before anything is pasted would otherwise be
+// written back to queued by the retry path, after the sweep. One
+// transaction, so a crash cannot leave the owner revoked with live
+// input still eligible, or the input ended with the owner still paired.
+func (s *Store) UpdateKVAndRefuseLiveInput(ctx context.Context, set map[string]string, deleteKeys []string, reason string) error {
+	_, err := s.updateKV(ctx, "", "", set, deleteKeys, reason)
+	return err
+}
+
+// UpdateKVIf is UpdateKV, but only if condKey still holds condValue when
+// the transaction writes. It reports false, and changes nothing, when the
+// condition no longer holds -- for example because `rex-tg unpair` in
+// another process deleted or rotated the key after the caller checked it.
+// The condition is tested by a write statement first in the transaction,
+// so it takes the write lock before deciding: a concurrent writer either
+// committed already (the condition sees its result) or waits.
+func (s *Store) UpdateKVIf(ctx context.Context, condKey, condValue string, set map[string]string, deleteKeys []string) (bool, error) {
+	return s.updateKV(ctx, condKey, condValue, set, deleteKeys, "")
+}
+
+// refuseLiveReason, when non-empty, ends every queued or typing inbound
+// row as refused with that reason, inside the same transaction.
+func (s *Store) updateKV(ctx context.Context, condKey, condValue string, set map[string]string, deleteKeys []string, refuseLiveReason string) (bool, error) {
+	applied := true
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		if condKey != "" {
+			r, err := tx.ExecContext(ctx, `UPDATE kv SET value=value WHERE key=? AND value=?`, condKey, condValue)
+			if err != nil {
+				return fmt.Errorf("store: check %q: %w", condKey, err)
+			}
+			if n, err := r.RowsAffected(); err != nil || n != 1 {
+				applied = false
+				return err
+			}
+		}
 		for _, key := range deleteKeys {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM kv WHERE key=?`, key); err != nil {
 				return fmt.Errorf("store: delete %q: %w", key, err)
@@ -529,6 +604,12 @@ func (s *Store) UpdateKV(ctx context.Context, set map[string]string, deleteKeys 
 				return fmt.Errorf("store: set %q: %w", key, err)
 			}
 		}
+		if refuseLiveReason != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE inbound SET state='refused', reason=? WHERE state IN ('queued','typing')`, refuseLiveReason); err != nil {
+				return fmt.Errorf("store: refuse live inbound: %w", err)
+			}
+		}
 		return nil
 	})
+	return applied, err
 }

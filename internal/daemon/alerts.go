@@ -601,7 +601,7 @@ func (d *daemon) alertReady(ctx context.Context, th store.Thread, al store.Alert
 				unlock()
 			}
 		}()
-		if err := d.deliveryCheck(ctx, th.ID, pane); err != nil {
+		if err := d.deliveryCheck(ctx, th.ID, 0, pane); err != nil {
 			respond("Not sent: "+err.Error()+".", true)
 			return pane, nil, nil
 		}

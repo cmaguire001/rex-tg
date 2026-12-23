@@ -282,7 +282,9 @@ AllOpenAlerts() ([]Alert, error)                       // all topics, for remind
 
 // Incoming updates
 InsertInbound(in Inbound) (bool, error)               // false when update_id exists
+InsertInboundIf(in Inbound, condKey, condValue string) (bool, error) // false when the condition no longer holds
 SetInboundState(updateID int64, state, reason string, at time.Time) error
+SetInboundStateIf(updateID int64, state, reason string, at time.Time, from ...string) (bool, error) // false when the row moved on
 QueuedInbound(threadID int64) ([]Inbound, error)     // state queued, oldest first
 RecoverTyping(at time.Time) ([]Inbound, error)       // at start: typing -> unknown
 DeliveredSince(threadID int64, since time.Time) ([]Inbound, error) // delivered, not yet acked
@@ -583,6 +585,7 @@ var ErrAlreadyRunning error
 var ErrUpdated error // the CLI refreshes the managed LaunchAgent; exit 75 is the fallback (design 9.6)
 func Run(ctx context.Context, opt Options) error                                   // until ctx ends
 func NewPairingCode(ctx context.Context, st *store.Store, now time.Time) (string, error) // used by `rex-tg login`
+func Unpair(ctx context.Context, st *store.Store) (bool, error)                    // used by `rex-tg unpair`; reports whether an owner was paired
 ```
 
 KV keys: `owner_user_id`, `owner_chat_id`, `bot_username`, `tg_offset`, `paused`, `pairing_code_hash`, `pairing_expires_at`, `pairing_attempts`, `turn:<thread id>` (the turn tracker snapshot as JSON; the sender owns the `progress` rows), `topic_close_pending:<thread>` (Telegram did not confirm a close that may be retryable; retry on next start), `mac_notice:<thread>` and `mac_answer:<thread>` (the Mac hold, design 8.4a), `agents_board` (`<chat>:<message>:<digest>` for the live `/agents` list, 8.7; old entries without a digest reconcile once), `remind:<alert>` (`<count>:<chat>:<message>` of an alert's newest reminder, 8.6), `telegram_hold` (JSON `{method, since, until}` of a Telegram wait, from the client's `OnHold`; deleted when the wait ends, before its note is sent, design 9.3).
@@ -612,6 +615,7 @@ The authoritative [CLI command and flag inventory](architecture.md#mac-cli-comma
 - `hook`: never prints and always exits 0. Reads at most 1 MiB of stdin, takes `REX_SESSION` and `REX_BLOCK` from the environment, does nothing when `REX_BLOCK` is empty, and writes the spool file described above.
 - `login`: reads the token (from the terminal with echo off, or stdin with `--token-stdin`), checks it with `getMe`, stores it with `keychain.Set`, then runs `pair`.
 - `pair`: opens the store, calls `daemon.NewPairingCode`, and prints "Send /start <code> to @<bot> within 10 minutes." The running daemon handles the code.
+- `unpair`: asks for confirmation unless `--yes`, calls `daemon.Unpair`, then kickstarts the launchd daemon and only reports success once the old daemon pid is gone from `launchctl print` (bounded poll), so no worker holding the old owner in memory can type after success. With a custom `--config` it warns instead of restarting the default job.
 - `daemon`: logs JSON to `LogDir()/rex-tg.log` through lumberjack (10 MB, 3 backups), plus stderr with `--log-stderr`; reads the token with `keychain.Get`; stops cleanly on SIGINT and SIGTERM.
 - `doctor` checks and prints one line each: the Rex CLI path and `whoami`, the token, `getMe` with `has_topics_enabled`, the pairing, the hooks and files from `install.Inspect`, the launchd agent, the database, the folder modes, and whether a daemon holds the lock.
 - `new`: takes one agent key and uses the current working folder. It finds the Rex session by its configured name or remembered ID, then adds a tab; if missing, it creates that session. `cux` uses the installed `cux` command. Arguments after the agent name are appended unchanged to the configured launch command. A file lock in the state folder serializes it with `/new`, so simultaneous first launches share a session. The daemon discovers the new agent from its hook; `/agents` opens its Telegram topic.

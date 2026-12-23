@@ -703,12 +703,16 @@ func (s *Server) externalRequestOK(r *http.Request) bool {
 	return false
 }
 
+// External pages also require a paired owner, like every other path: a
+// learned or configured Tailscale login alone must not keep reading after
+// `rex-tg unpair`, including before the daemon restarts (s.owner reads the
+// owner fresh, so the gate closes the moment the revocation commits).
 func (s *Server) externalBookmarksAvailable(login string) bool {
-	return s.tailnet && s.bookmarks != nil && s.launch != nil && s.logins != nil && s.logins.OwnerLoginOK(login)
+	return s.tailnet && s.owner() != 0 && s.bookmarks != nil && s.launch != nil && s.logins != nil && s.logins.OwnerLoginOK(login)
 }
 
 func (s *Server) externalAnswerAvailable(login string) bool {
-	return s.tailnet && s.logins != nil && s.logins.OwnerLoginOK(login)
+	return s.tailnet && s.owner() != 0 && s.logins != nil && s.logins.OwnerLoginOK(login)
 }
 
 func (s *Server) externalBookmarksRequestOK(r *http.Request) bool {
@@ -780,7 +784,7 @@ func (s *Server) externalAnswer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) externalFileAvailable(p Page) bool {
-	if !s.tailnet || s.logins == nil || s.files == nil || !s.files() || p.Dir == "" {
+	if !s.tailnet || s.owner() == 0 || s.logins == nil || s.files == nil || !s.files() || p.Dir == "" {
 		return false
 	}
 	return p.Kind == KindFiles || p.Kind == KindProject || p.Kind == KindAnswer || p.Kind == KindAnnotate
@@ -791,7 +795,7 @@ func (s *Server) externalFileAvailable(p Page) bool {
 // data in the URL; Tailscale Serve supplies the login identity.
 func (s *Server) externalFile(w http.ResponseWriter, r *http.Request) {
 	login := tailnetLogin(r)
-	if !s.tailnet || !fromTailnet(r) || s.logins == nil || !s.logins.OwnerLoginOK(login) {
+	if !s.tailnet || !fromTailnet(r) || s.owner() == 0 || s.logins == nil || !s.logins.OwnerLoginOK(login) {
 		s.noteRefusal("external file preview from an unverified Tailscale login")
 		http.NotFound(w, r)
 		return

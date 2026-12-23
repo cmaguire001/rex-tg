@@ -129,3 +129,52 @@ func TestPairingSaveFailureKeepsCodeValid(t *testing.T) {
 	e.tg.PushMessage(chatID, 0, ownerID, "/start "+code)
 	e.waitText(0, "Paired")
 }
+
+// Unpair clears the owner, the pairing state, and the learned Mini App
+// logins, and rotates the keyboard-button key, so the old account's
+// buttons stop working and cannot teach a new login.
+func TestUnpairClearsOwnerAndLogins(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/rex-tg.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	seed := map[string]string{
+		"owner_user_id": "7", "owner_chat_id": "7",
+		"pairing_code_hash": "h", "pairing_expires_at": "1",
+		"pairing_attempts": "2", "pairing_senders": "{}",
+		"mini_logins": `["you@example.com"]`, "reply_keyboard": "9:3:-",
+		"kb_key": "old-key", "kb_gen": "3", "bot_username": "keepme",
+		"sched:5": `{"thread":1,"at":9999999999,"text":"queued by the old owner"}`,
+	}
+	for k, v := range seed {
+		if err := st.Set(ctx, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	was, err := daemon.Unpair(ctx, st)
+	if err != nil || !was {
+		t.Fatalf("Unpair = %v, %v, want true, nil", was, err)
+	}
+	for _, k := range []string{"owner_user_id", "owner_chat_id", "pairing_code_hash",
+		"pairing_expires_at", "pairing_attempts", "pairing_senders", "mini_logins", "reply_keyboard", "sched:5"} {
+		if _, ok, _ := st.Get(ctx, k); ok {
+			t.Errorf("%s is still stored after unpair", k)
+		}
+	}
+	if v, ok, _ := st.Get(ctx, "kb_key"); !ok || v == "old-key" || len(v) != 64 {
+		t.Errorf("kb_key = %q, %v, want a new 64-character key", v, ok)
+	}
+	if v, _, _ := st.Get(ctx, "kb_gen"); v != "4" {
+		t.Errorf("kb_gen = %q, want 4", v)
+	}
+	if v, ok, _ := st.Get(ctx, "bot_username"); !ok || v != "keepme" {
+		t.Errorf("bot_username = %q, %v, want it kept", v, ok)
+	}
+	// Unpairing again is a no-op that reports nobody was paired.
+	was, err = daemon.Unpair(ctx, st)
+	if err != nil || was {
+		t.Fatalf("second Unpair = %v, %v, want false, nil", was, err)
+	}
+}

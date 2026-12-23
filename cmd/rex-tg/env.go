@@ -46,6 +46,8 @@ type Env struct {
 	TelegramBase string
 	// Runner runs launchctl.
 	Runner install.Runner
+	// Sleep waits between launchctl tries. Nil means time.Sleep.
+	Sleep func(time.Duration)
 	// UID is the user ID for gui/<uid>.
 	UID string
 	// Interactive runs a command attached to the terminal.
@@ -95,6 +97,9 @@ func (e Env) withDefaults() Env {
 		e.Runner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return exec.CommandContext(ctx, name, args...).CombinedOutput()
 		}
+	}
+	if e.Sleep == nil {
+		e.Sleep = time.Sleep
 	}
 	if e.UID == "" {
 		e.UID = strconv.Itoa(os.Getuid())
@@ -191,6 +196,8 @@ Commands:
   dashboard               open the local dashboard in the default browser
   login [--token-stdin]   store the bot token in the Keychain, check it, and pair
   pair                    print a new pairing code for /start
+  unpair [--config F] [--yes]
+                          revoke the paired Telegram account
   new [--config F] <pi|cux|claude|codex> [agent args...]
                           start in this folder; pass later arguments unchanged
   install [--only pi|claude|codex] [--no-load]
@@ -226,6 +233,8 @@ func run(ctx context.Context, args []string, env Env) int {
 		return loginCmd(ctx, rest, env)
 	case "pair":
 		return pairCmd(ctx, rest, env)
+	case "unpair":
+		return unpairCmd(ctx, rest, env)
 	case "new":
 		return newCmd(ctx, rest, env)
 	case "install":

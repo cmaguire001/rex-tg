@@ -634,3 +634,200 @@ func TestSameBinary(t *testing.T) {
 		t.Error("another file counts as the same binary")
 	}
 }
+
+func seedOwner(t *testing.T, te *testEnv) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(te.stateDir(), "rex-tg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for k, v := range map[string]string{
+		"owner_user_id": "7", "owner_chat_id": "7", "mini_logins": `["you@example.com"]`,
+	} {
+		if err := st.Set(context.Background(), k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func ownerStored(t *testing.T, te *testEnv) bool {
+	t.Helper()
+	st, err := store.Open(filepath.Join(te.stateDir(), "rex-tg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, ok, _ := st.Get(context.Background(), "owner_user_id")
+	return ok
+}
+
+// `rex-tg unpair --yes` revokes the owner and restarts the launchd daemon,
+// which keeps the old owner in memory until it restarts.
+func TestUnpair(t *testing.T) {
+	te := newTestEnv(t)
+	seedOwner(t, te)
+	if code := te.run("unpair", "--yes"); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stderr)
+	}
+	if ownerStored(t, te) {
+		t.Error("owner_user_id is still stored after unpair")
+	}
+	out := te.stdout.String()
+	if !strings.Contains(out, "Unpaired.") || !strings.Contains(out, "Restarted the daemon") {
+		t.Errorf("output %q", out)
+	}
+	if calls := strings.Join(te.runner.all(), "\n"); !strings.Contains(calls, "launchctl kickstart -k gui/501/local.rex-tg") {
+		t.Errorf("launchctl calls:\n%s", calls)
+	}
+}
+
+// Without --yes, anything but typing "unpair" leaves the owner in place.
+func TestUnpairNeedsConfirmation(t *testing.T) {
+	te := newTestEnv(t)
+	seedOwner(t, te)
+	te.Stdin = strings.NewReader("yes\n")
+	if code := te.run("unpair"); code == 0 {
+		t.Fatalf("exit 0, output %q", te.stdout)
+	}
+	if !ownerStored(t, te) {
+		t.Error("owner was revoked without the confirmation word")
+	}
+	te.Stdin = strings.NewReader("unpair\n")
+	if code := te.run("unpair"); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stderr)
+	}
+	if ownerStored(t, te) {
+		t.Error("owner_user_id is still stored after confirmed unpair")
+	}
+}
+
+// Unpairing with nobody paired is a clear no-op; without a launchd job the
+// restart cannot be confirmed, so it warns on stderr and exits non-zero
+// instead of claiming success while a daemon may keep an old owner.
+func TestUnpairWhenNotPaired(t *testing.T) {
+	te := newTestEnv(t)
+	st, err := store.Open(filepath.Join(te.stateDir(), "rex-tg.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	te.runner.fail = func(string) bool { return true }
+	if code := te.run("unpair", "--yes"); code == 0 {
+		t.Fatalf("exit 0, output %q", te.stdout)
+	}
+	if out := te.stdout.String(); !strings.Contains(out, "No owner was paired") {
+		t.Errorf("output %q", out)
+	}
+	if errOut := te.stderr.String(); !strings.Contains(errOut, "NOT YET IN EFFECT") ||
+		!strings.Contains(errOut, "Restart the daemon now") {
+		t.Errorf("stderr %q", errOut)
+	}
+}
+
+// If the daemon restart cannot be confirmed, unpair must not report
+// success: the running daemon keeps the old owner in memory with full
+// control until it restarts, so the command exits non-zero and says the
+// revocation is not yet in effect. The stored revocation still happens.
+func TestUnpairRestartFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(string) bool
+	}{
+		{"no launchd job", func(c string) bool { return strings.HasPrefix(c, "launchctl print") }},
+		{"kickstart fails", func(c string) bool { return strings.HasPrefix(c, "launchctl kickstart") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := newTestEnv(t)
+			seedOwner(t, te)
+			te.runner.fail = tc.fail
+			if code := te.run("unpair", "--yes"); code == 0 {
+				t.Fatalf("exit 0, output %q", te.stdout)
+			}
+			if ownerStored(t, te) {
+				t.Error("owner_user_id is still stored after unpair")
+			}
+			out := te.stdout.String()
+			if strings.Contains(out, "can no longer control") || strings.Contains(out, "takes effect now") {
+				t.Errorf("claimed success without a confirmed restart: %q", out)
+			}
+			errOut := te.stderr.String()
+			if !strings.Contains(errOut, "NOT YET IN EFFECT") ||
+				!strings.Contains(errOut, "Restart the daemon now") ||
+				!strings.Contains(errOut, "foreground") {
+				t.Errorf("stderr %q", errOut)
+			}
+		})
+	}
+}
+
+// With no database yet, unpair still tries to restart the daemon: one may
+// be running against a deleted or moved state directory, holding the old
+// owner in memory. Only a confirmed restart is a success.
+func TestUnpairMissingDatabase(t *testing.T) {
+	te := newTestEnv(t)
+	if code := te.run("unpair", "--yes"); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stderr)
+	}
+	if calls := strings.Join(te.runner.all(), "\n"); !strings.Contains(calls, "launchctl kickstart -k gui/501/local.rex-tg") {
+		t.Errorf("launchctl calls:\n%s", calls)
+	}
+	if out := te.stdout.String(); !strings.Contains(out, "No owner is paired (no database yet)") {
+		t.Errorf("output %q", out)
+	}
+
+	te = newTestEnv(t)
+	te.runner.fail = func(string) bool { return true }
+	if code := te.run("unpair", "--yes"); code == 0 {
+		t.Fatalf("exit 0, output %q", te.stdout)
+	}
+	if out := te.stdout.String(); strings.Contains(out, "Run `rex-tg pair`") {
+		t.Errorf("claimed full success without a confirmed restart: %q", out)
+	}
+	if errOut := te.stderr.String(); !strings.Contains(errOut, "NOT YET IN EFFECT") {
+		t.Errorf("stderr %q", errOut)
+	}
+}
+
+// With --config, unpair revokes in that config's database but must not
+// restart (or claim to have restarted) the default launchd job, which
+// runs a different config: it warns and exits non-zero instead.
+func TestUnpairCustomConfig(t *testing.T) {
+	te := newTestEnv(t)
+	seedOwner(t, te)
+	other := filepath.Join(te.home, "other.toml")
+	if err := os.WriteFile(other, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := te.run("unpair", "--yes", "--config", other); code == 0 {
+		t.Fatalf("exit 0, output %q", te.stdout)
+	}
+	if ownerStored(t, te) {
+		t.Error("owner_user_id is still stored after unpair")
+	}
+	if calls := strings.Join(te.runner.all(), "\n"); strings.Contains(calls, "launchctl") {
+		t.Errorf("restarted the default launchd job for a custom config:\n%s", calls)
+	}
+	if errOut := te.stderr.String(); !strings.Contains(errOut, "NOT YET IN EFFECT") ||
+		!strings.Contains(errOut, "--config") {
+		t.Errorf("stderr %q", errOut)
+	}
+}
+
+// Spelling out the default config path with --config is not a custom
+// config: the launchd job runs that same file, so unpair restarts it and
+// reports success instead of warning.
+func TestUnpairExplicitDefaultConfig(t *testing.T) {
+	te := newTestEnv(t)
+	seedOwner(t, te)
+	spelled := te.home + "/.config/other/../rex-tg/./config.toml"
+	if code := te.run("unpair", "--yes", "--config", spelled); code != 0 {
+		t.Fatalf("exit %d: %s", code, te.stderr)
+	}
+	if ownerStored(t, te) {
+		t.Error("owner_user_id is still stored after unpair")
+	}
+	if calls := strings.Join(te.runner.all(), "\n"); !strings.Contains(calls, "launchctl kickstart -k gui/501/local.rex-tg") {
+		t.Errorf("launchctl calls:\n%s", calls)
+	}
+}

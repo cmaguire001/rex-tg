@@ -245,7 +245,7 @@ func (d *daemon) runRecreate(th store.Thread, updateID int64) {
 		fail("Could not verify " + name + "'s neutral empty idle prompt; nothing was sent.")
 		return
 	}
-	if err := d.deliveryCheck(ctx, th.ID, binding.pane); err != nil {
+	if err := d.deliveryCheck(ctx, th.ID, 0, binding.pane); err != nil {
 		fail("The topic or " + name + " process changed; nothing was sent.")
 		return
 	}

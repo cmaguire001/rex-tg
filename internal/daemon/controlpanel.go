@@ -826,7 +826,7 @@ func (d *daemon) pruneFolderHides() {
 func (c *controlPanel) config(a miniapp.ControlAction) miniapp.ControlResult {
 	d := c.d
 	th, err := d.st.Thread(d.ctx, a.Thread)
-	if err != nil || th.Status == store.ThreadClosed {
+	if err != nil || th.Status == store.ThreadClosed || th.ChatID != d.ownerChat {
 		return controlFail("This topic is closed. Open Config again from the topic.")
 	}
 	if a.Conv <= 0 || th.CurrentConversationID != a.Conv {
@@ -937,7 +937,7 @@ func (c *controlPanel) config(a miniapp.ControlAction) miniapp.ControlResult {
 func (c *controlPanel) notes(a miniapp.ControlAction) miniapp.ControlResult {
 	d := c.d
 	th, err := d.st.Thread(d.ctx, a.Thread)
-	if err != nil || th.Status == store.ThreadClosed {
+	if err != nil || th.Status == store.ThreadClosed || th.ChatID != d.ownerChat {
 		return controlFail("This topic is closed. Use Copy, and paste the notes where the agent is.")
 	}
 	if a.Conv <= 0 || th.CurrentConversationID != a.Conv {
@@ -955,7 +955,7 @@ func (c *controlPanel) notes(a miniapp.ControlAction) miniapp.ControlResult {
 func (c *controlPanel) templateMessage(a miniapp.ControlAction) miniapp.ControlResult {
 	d := c.d
 	th, err := d.st.Thread(d.ctx, a.Thread)
-	if err != nil || th.Status == store.ThreadClosed {
+	if err != nil || th.Status == store.ThreadClosed || th.ChatID != d.ownerChat {
 		return controlFail("This topic is closed. Open Templates from the topic where you want to send this message.")
 	}
 	if a.Conv <= 0 || th.CurrentConversationID != a.Conv {

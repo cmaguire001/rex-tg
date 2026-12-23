@@ -75,6 +75,7 @@ func BotCommands() []telegram.BotCommand {
 func (d *daemon) startup(ctx context.Context) error {
 	d.ownerUser = d.kvInt("owner_user_id")
 	d.ownerChat = d.kvInt("owner_chat_id")
+	d.kb.ownerChat.Store(d.ownerChat)
 	if v, ok, _ := d.st.Get(ctx, "paused"); ok && v == "1" {
 		d.paused.Store(true)
 	}
@@ -111,8 +112,8 @@ func (d *daemon) startup(ctx context.Context) error {
 	if err := d.getMe(ctx); err != nil {
 		return err
 	}
+	d.initKeyboard(ctx) // owner and key from one snapshot; also refreshes the cached owner
 	d.setCommands(ctx, d.tg)
-	d.initKeyboard(ctx) // the key, and whether the buttons open the Mini App
 	d.showKeyboard(ctx)
 
 	threads, err := d.st.Threads(ctx)

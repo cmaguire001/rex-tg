@@ -38,7 +38,9 @@ func (c *controlPanel) automationAction(a miniapp.ControlAction) miniapp.Control
 			return controlFail("Recurring automations need an expiry within 90 days.")
 		}
 		if def.Revision == 0 {
-			if _, conv, ok, err := d.st.CurrentTopicConversation(d.ctx, def.Thread, def.Origin); err != nil || !ok || string(conv.Runtime) != def.Runtime {
+			// The result posts to def.Thread, so it must be a topic
+			// of the paired owner's chat, not a previous owner's.
+			if th, conv, ok, err := d.st.CurrentTopicConversation(d.ctx, def.Thread, def.Origin); err != nil || !ok || th.ChatID != d.ownerChat || string(conv.Runtime) != def.Runtime {
 				return controlFail("Choose an open topic that still belongs to this exact agent session.")
 			}
 			definitions, err := d.st.AutomationDefinitions(d.ctx, d.ownerUser)

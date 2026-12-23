@@ -27,6 +27,11 @@ func storeDaemon(t *testing.T) *daemon {
 	t.Cleanup(func() { _ = st.Close() })
 	d := &daemon{st: st, ctx: context.Background(), cfg: config.Default("/h"), log: slog.New(slog.NewTextHandler(io.Discard, nil)), kb: &keyboardSource{}}
 	d.kb.snap.Store(&kbSnap{key: testButtonsKey, gen: "1"})
+	// initKeyboard keeps the key in the store; login learning and rekey
+	// write conditionally on it still being there.
+	if err := st.Set(context.Background(), kbKeyKV, testButtonsKey); err != nil {
+		t.Fatal(err)
+	}
 	d.logins = &miniLogins{d: d}
 	return d
 }

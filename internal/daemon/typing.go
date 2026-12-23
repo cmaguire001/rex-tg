@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -194,14 +195,30 @@ func (d *daemon) queueText(threadID, orig, tgMsg int64, text, kind string, act i
 	if err != nil || th.Status == store.ThreadClosed {
 		return false
 	}
+	// The destination must be a topic of the paired owner's chat. Topics
+	// of a previous owner stay open after unpair; queueing the new
+	// owner's text there would also copy it to the revoked chat (the
+	// annot/template sent notes), so every producer is refused here.
+	if th.ChatID != d.ownerChat {
+		return false
+	}
 	id := -orig
-	inserted, err := d.st.InsertInbound(d.ctx, d.textRow(th, orig, tgMsg, text, kind))
+	// Conditional on this owner still being paired in the store: an
+	// async producer (media, control panel, schedule) can finish after
+	// unpair ended the old owner's input, while this daemon still
+	// holds that owner in memory. Its row must not be created then.
+	inserted, err := d.st.InsertInboundIf(d.ctx, d.textRow(th, orig, tgMsg, text, kind),
+		"owner_user_id", strconv.FormatInt(d.ownerUser, 10))
 	if err != nil {
 		d.log.Warn("queue text", "err", err)
 		return false
 	}
 	if !inserted {
-		return true
+		// A repeat of a row that is still live or already handled
+		// counts as queued; a row unpair refused, or no row at all
+		// because the owner is gone, does not.
+		in, ok, err := d.st.InboundByID(d.ctx, id)
+		return err == nil && ok && in.State != store.InboundRefused && in.State != store.InboundExpired
 	}
 	if act != inbound.ActText {
 		d.actions[id] = act
@@ -259,6 +276,13 @@ func (d *daemon) joined(g inbound.Joined) {
 // pump starts the delivery of the oldest queued message of each topic that
 // has one and is not busy (flow 4).
 func (d *daemon) pump(now time.Time) {
+	// Nothing is typed while no owner is paired: input queued by an owner
+	// who has since been unpaired (rex-tg unpair, then a restart) must not
+	// deliver. The rows stay queued; once a new owner pairs, the FromID
+	// check below refuses the old owner's rows instead of typing them.
+	if d.ownerUser == 0 {
+		return
+	}
 	for tid := range d.dirty {
 		if d.busy[tid] || now.Before(d.nextPrep[tid]) {
 			continue
@@ -292,6 +316,10 @@ func (d *daemon) pump(now time.Time) {
 			continue
 		}
 		in := *pick
+		if in.FromID != d.ownerUser {
+			d.refuse(th, in, "the sender is no longer the paired owner")
+			continue
+		}
 		act, forced := d.actions[in.UpdateID]
 		if !forced {
 			act = inbound.ActText
@@ -460,7 +488,11 @@ func (d *daemon) onPrepared(e evPrepared) {
 			sendable := d.sendNowEligibleCount(tid)
 			d.waitSendables[e.in.UpdateID] = sendable
 			d.postWaitNotice(th, e.in.UpdateID, text, n, sendable)
-			if err := d.st.SetInboundState(d.ctx, e.in.UpdateID, store.InboundQueued, reasonWaitNoticed, d.now()); err != nil {
+			// Conditional on the row still being queued: stillQueued
+			// above and this write are not one step, and unpair may
+			// have refused the row in between. A stale wait must not
+			// write it back to queued.
+			if _, err := d.st.SetInboundStateIf(d.ctx, e.in.UpdateID, store.InboundQueued, reasonWaitNoticed, d.now(), store.InboundQueued); err != nil {
 				d.log.Warn("waiting: state", "err", err)
 			}
 		}
@@ -470,6 +502,11 @@ func (d *daemon) onPrepared(e evPrepared) {
 		// The checks ran in a worker. Make sure nothing changed since, right
 		// before typing (design section 9.5).
 		switch {
+		case d.ownerUser == 0 || e.in.FromID != d.ownerUser:
+			// The checks ran in a worker; re-verify the sender is still
+			// the paired owner right before typing.
+			delete(d.busy, tid)
+			d.refuse(th, e.in, "the sender is no longer the paired owner")
 		case th.Status == store.ThreadClosed:
 			delete(d.busy, tid)
 			d.refuse(th, e.in, inbound.ReasonTopicNotLive)
@@ -558,8 +595,13 @@ func (d *daemon) replyTopic(th store.Thread, tag, html string) {
 // startTyping sets the row to typing and pastes the text and Enter in a
 // worker (flow 4).
 func (d *daemon) startTyping(th store.Thread, in store.Inbound, res prepResult) {
-	if err := d.st.SetInboundState(d.ctx, in.UpdateID, store.InboundTyping, "", d.now()); err != nil {
+	// Conditional on the row still being queued, so a row unpair refused
+	// after the prepare checks is never typed.
+	started, err := d.st.SetInboundStateIf(d.ctx, in.UpdateID, store.InboundTyping, "", d.now(), store.InboundQueued)
+	if err != nil {
 		d.log.Warn("typing: state", "err", err)
+	}
+	if err != nil || !started {
 		delete(d.busy, th.ID)
 		return
 	}
@@ -581,21 +623,23 @@ func (d *daemon) startTyping(th store.Thread, in store.Inbound, res prepResult) 
 	pane, text, piVim, claudeVim, guard, errorRecovery, steered := res.pane, in.Body, res.rt == agents.Pi, res.rt == agents.Claude, res.guard, res.errorRecovery, res.steered
 	d.spawn(func() {
 		defer cancel()
-		err := d.typeInto(ctx, th.ID, pane, text, delay, submit, piVim, claudeVim, guard, errorRecovery)
+		err := d.typeInto(ctx, th.ID, in.UpdateID, pane, text, delay, submit, piVim, claudeVim, guard, errorRecovery)
 		d.emit(evTyped{thread: th.ID, in: in, steered: steered, err: err})
 	})
 }
 
 // Outcomes of typeInto that are not plain failures.
 var (
-	errPausedBefore = errors.New("typing is paused")
-	errGoneBefore   = errors.New("the agent is not in front")
-	errTargetBefore = errors.New("the topic or agent session changed")
-	errRetryBefore  = errors.New("the pane could not be checked")
-	errPromptBefore = errors.New("a prompt is on the screen")
-	errStoppedAfter = errors.New("the text was pasted but Enter was not pressed")
-	errPaste        = errors.New("the paste failed")
-	errSubmit       = errors.New("pressing the submit key failed")
+	errPausedBefore  = errors.New("typing is paused")
+	errGoneBefore    = errors.New("the agent is not in front")
+	errTargetBefore  = errors.New("the topic or agent session changed")
+	errRetryBefore   = errors.New("the pane could not be checked")
+	errPromptBefore  = errors.New("a prompt is on the screen")
+	errStoppedAfter  = errors.New("the text was pasted but Enter was not pressed")
+	errRevokedBefore = errors.New("the message was revoked before it was typed")
+	errRevokedAfter  = errors.New("the text was pasted but the message was revoked before Enter")
+	errPaste         = errors.New("the paste failed")
+	errSubmit        = errors.New("pressing the submit key failed")
 )
 
 // currentProgramState reads the latest status reported by the process in the
@@ -672,8 +716,13 @@ func (d *daemon) safeKey(ctx context.Context, pane store.Pane) error {
 // deliveryCheck binds an in-flight delivery to the topic, conversation and
 // pane checked by prepare. A /clear or resume can replace the conversation
 // without replacing the foreground process. Re-read the binding after the
-// process RPC, which may have been in flight when the topic changed.
-func (d *daemon) deliveryCheck(ctx context.Context, threadID int64, pane store.Pane) error {
+// process RPC, which may have been in flight when the topic changed. When
+// updateID names the inbound row being typed, the row must also still be
+// typing: the worker can wait for the pane lock after the typing
+// transition while unpair refuses the row, and neither the paste nor Enter
+// had reached Rex then. A read error fails closed. Callers pressing keys
+// for a live command pass 0 and get the binding checks only.
+func (d *daemon) deliveryCheck(ctx context.Context, threadID, updateID int64, pane store.Pane) error {
 	if ctx.Err() != nil {
 		return errTargetBefore
 	}
@@ -702,6 +751,15 @@ func (d *daemon) deliveryCheck(ctx context.Context, threadID int64, pane store.P
 		current.Session != pane.Session || current.Block != pane.Block || current.PID != pane.PID || current.ProcessName != pane.ProcessName {
 		return errTargetBefore
 	}
+	if updateID != 0 {
+		in, ok, err := d.st.InboundByID(ctx, updateID)
+		if err != nil {
+			return errRetryBefore
+		}
+		if !ok || in.State != store.InboundTyping {
+			return errRevokedBefore
+		}
+	}
 	return nil
 }
 
@@ -715,18 +773,20 @@ func (d *daemon) promptShown(ctx context.Context, pane store.Pane) (bool, error)
 	return screenHasPrompt(lastLines(screen, alertLines), nil), nil
 }
 
-// typeInto pastes the text, waits, and presses the submit key. The safety
+// typeInto pastes the text, waits, and presses the submit key. updateID
+// is the inbound row being typed and is never 0: the 0 sentinel is only
+// for live-command callers of deliveryCheck, which have no row. The safety
 // checks run again before the paste and before the submit key. With guard
 // (the agent works), the screen must also show no prompt at both points: a
 // paste would go into the prompt, and Enter would pick its answer. Errors
 // never carry Rex's output, which could hold the typed text.
-func (d *daemon) typeInto(ctx context.Context, threadID int64, pane store.Pane, text string, delay time.Duration, submit string, piVim, claudeVim, guard, errorRecovery bool) error {
+func (d *daemon) typeInto(ctx context.Context, threadID, updateID int64, pane store.Pane, text string, delay time.Duration, submit string, piVim, claudeVim, guard, errorRecovery bool) error {
 	unlock, err := d.beginPaneInput(ctx, pane.Session, pane.Block)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	check := func() error { return d.deliveryCheck(ctx, threadID, pane) }
+	check := func() error { return d.deliveryCheck(ctx, threadID, updateID, pane) }
 	if err := check(); err != nil {
 		return err
 	}
@@ -761,14 +821,26 @@ func (d *daemon) typeInto(ctx context.Context, threadID int64, pane store.Pane, 
 	if errorRecovery && !d.errorRecoveryStillSafe(ctx, pane) {
 		return errRetryBefore
 	}
+	if errorRecovery {
+		// The status RPCs above may have been in flight when unpair
+		// refused the row; re-read it after them, before the paste.
+		if err := check(); err != nil {
+			return err
+		}
+	}
 	if err := d.rx.Paste(ctx, pane.Session, pane.Block, text); err != nil {
 		return errPaste
 	}
 	if delay > 0 && !sleepCtx(ctx, delay) {
 		return ctx.Err()
 	}
-	// Enter must not reach a shell, and /pause must stop it too.
+	// Enter must not reach a shell, and /pause must stop it too. The row
+	// is re-read here as well: unpair may have refused it while the paste
+	// was in flight, and Enter had not reached Rex then.
 	if err := check(); err != nil {
+		if errors.Is(err, errRevokedBefore) {
+			return errRevokedAfter
+		}
 		return errStoppedAfter
 	}
 	if guard {
@@ -776,11 +848,22 @@ func (d *daemon) typeInto(ctx context.Context, threadID int64, pane store.Pane, 
 			return errStoppedAfter // a prompt came up after the paste
 		}
 		if err := check(); err != nil {
+			if errors.Is(err, errRevokedBefore) {
+				return errRevokedAfter
+			}
 			return errStoppedAfter
 		}
 	}
 	if errorRecovery && !d.errorRecoveryStillSafe(ctx, pane) {
 		return errStoppedAfter
+	}
+	if errorRecovery {
+		if err := check(); err != nil {
+			if errors.Is(err, errRevokedBefore) {
+				return errRevokedAfter
+			}
+			return errStoppedAfter
+		}
 	}
 	if err := d.rx.SendKeys(ctx, pane.Session, pane.Block, submit); err != nil {
 		return errSubmit
@@ -801,16 +884,47 @@ func (d *daemon) onTyped(e evTyped) {
 	delete(d.busy, e.thread)
 	d.dirty[e.thread] = true
 	now := d.now()
+	// Unpair may have ended the row while the worker ran, whatever
+	// outcome it reports (when this re-read succeeds; a read error or
+	// unpair landing after it leaves the narrow window the branches
+	// below already had): deliveryCheck checks pause, process and topic
+	// before the row, and a prompt after the paste or a failed paste
+	// returns without reading it. A row unpair refused stays refused:
+	// no requeue, no unknown, no reaction or notice from the revoked
+	// delivery. The pending control value and joined extras are dropped,
+	// as in the other terminal outcomes.
+	if row, ok, err := d.st.InboundByID(d.ctx, e.in.UpdateID); err == nil && ok &&
+		row.State == store.InboundRefused && row.Reason == "unpaired" {
+		d.controlTyped(e.in.UpdateID, false)
+		d.forget(e.in.UpdateID)
+		delete(d.extra, e.in.UpdateID)
+		return
+	}
 	switch {
+	case errors.Is(e.err, errRevokedBefore), errors.Is(e.err, errRevokedAfter):
+		// Same revoked cleanup as above, for when the row re-read
+		// itself failed.
+		d.controlTyped(e.in.UpdateID, false)
+		d.forget(e.in.UpdateID)
+		delete(d.extra, e.in.UpdateID)
+		return
 	case errors.Is(e.err, errPausedBefore), errors.Is(e.err, errRetryBefore), errors.Is(e.err, errPromptBefore), errors.Is(e.err, errClaudeRecreateDraft), errors.Is(e.err, errCodexRecreateDraft):
 		if th, err := d.st.Thread(d.ctx, e.thread); err == nil && th.Status == store.ThreadClosed {
 			d.refuse(th, e.in, inbound.ReasonTopicNotLive)
 			return
 		}
 		// Nothing was typed. The message waits and is checked again; after
-		// a prompt on the screen, not before a second has passed.
-		if err := d.st.SetInboundState(d.ctx, e.in.UpdateID, store.InboundQueued, e.in.Reason, now); err != nil {
+		// a prompt on the screen, not before a second has passed. The
+		// write is conditional on the row still being typing: unpair
+		// ends typing rows too, and a revoked row must not come back
+		// as queued.
+		applied, err := d.st.SetInboundStateIf(d.ctx, e.in.UpdateID, store.InboundQueued, e.in.Reason, now, store.InboundTyping)
+		if err != nil {
 			d.log.Warn("typing: state", "err", err)
+		}
+		if err == nil && !applied {
+			d.forget(e.in.UpdateID)
+			return
 		}
 		if errors.Is(e.err, errPromptBefore) {
 			d.nextPrep[e.thread] = now.Add(max(time.Second, d.timing.Prep))
@@ -829,8 +943,14 @@ func (d *daemon) onTyped(e evTyped) {
 	case errors.Is(e.err, errVimStuck):
 		// Nothing was pasted. The message waits; the next try comes after a
 		// pause, and presses no key while the editor shows the same label.
-		if err := d.st.SetInboundState(d.ctx, e.in.UpdateID, store.InboundQueued, e.in.Reason, now); err != nil {
+		// Conditional on still typing, as above: no requeue after unpair.
+		applied, err := d.st.SetInboundStateIf(d.ctx, e.in.UpdateID, store.InboundQueued, e.in.Reason, now, store.InboundTyping)
+		if err != nil {
 			d.log.Warn("typing: state", "err", err)
+		}
+		if err == nil && !applied {
+			d.forget(e.in.UpdateID)
+			return
 		}
 		d.nextPrep[e.thread] = now.Add(d.timing.VimRetry)
 		if !d.vimNoticed[e.in.UpdateID] {

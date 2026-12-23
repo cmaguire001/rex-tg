@@ -190,6 +190,12 @@ func (d *daemon) tickSchedules(now time.Time) {
 		return
 	}
 	d.lastSched = now
+	// A legacy schedule is the old owner's queued input: it must not fire
+	// while no owner is paired (rex-tg unpair also clears sched:* keys, so
+	// one planted before unpair does not fire for a later owner either).
+	if d.ownerUser == 0 {
+		return
+	}
 	d.loadSchedules()
 	for id, s := range d.sched {
 		at := time.Unix(s.At, 0)

@@ -34,6 +34,55 @@ const (
 // pairingKeys are the kv keys of a live pairing code.
 var pairingKeys = []string{"pairing_code_hash", "pairing_expires_at", "pairing_attempts", pairingSenders}
 
+// Unpair revokes the paired owner, for `rex-tg unpair` on the Mac. It
+// clears the owner and any pairing state, forgets the learned Mini App
+// logins, clears legacy scheduled messages, ends every live inbound row,
+// queued or typing (input from before unpair must not type afterwards,
+// not even if the same account pairs again once secured), and makes a new
+// keyboard-button key (the old buttons, which live in the old owner's
+// chat, stop working, and their key cannot teach a new login), all in one
+// transaction. It reports whether an owner was paired.
+// A running daemon keeps the old owner in memory, so the caller must
+// restart it for the revocation to take effect at once.
+func Unpair(ctx context.Context, st *store.Store) (bool, error) {
+	owner, ok, err := st.Get(ctx, "owner_user_id")
+	if err != nil {
+		return false, fmt.Errorf("daemon: read the owner: %w", err)
+	}
+	chat, chatOK, err := st.Get(ctx, "owner_chat_id")
+	if err != nil {
+		return false, fmt.Errorf("daemon: read the owner chat: %w", err)
+	}
+	gen, _, err := st.Get(ctx, kbGenKV)
+	if err != nil {
+		return false, fmt.Errorf("daemon: read the key generation: %w", err)
+	}
+	// initKeyboard treats a missing generation as 1. A corrupt value also
+	// lands on 2, which is harmless: the key itself rotates below, and the
+	// generation only labels the keyboard version.
+	nextGen := 2
+	if n, err := strconv.Atoi(gen); err == nil && n >= 1 {
+		nextGen = n + 1
+	}
+	// Legacy /at schedules are the old owner's queued input; clear them in
+	// the same transaction so they cannot fire for a later owner. New
+	// schedules cannot be created (the command is retired), so listing the
+	// keys before the transaction cannot miss a fresh one.
+	schedKeys, err := st.KeysWithPrefix(ctx, schedPrefix)
+	if err != nil {
+		return false, fmt.Errorf("daemon: list schedules: %w", err)
+	}
+	deleteKeys := append([]string{"owner_user_id", "owner_chat_id", miniLoginsKey, keyboardKey}, pairingKeys...)
+	deleteKeys = append(deleteKeys, schedKeys...)
+	if err := st.UpdateKVAndRefuseLiveInput(ctx, map[string]string{
+		kbKeyKV: newKey(),
+		kbGenKV: strconv.Itoa(nextGen),
+	}, deleteKeys, "unpaired"); err != nil {
+		return false, fmt.Errorf("daemon: unpair: %w", err)
+	}
+	return (ok && owner != "") || (chatOK && chat != ""), nil
+}
+
 // NewPairingCode creates a one-time pairing code, stores its hash with a
 // 10-minute expiry, and returns the code for `rex-tg login` to print.
 func NewPairingCode(ctx context.Context, st *store.Store, now time.Time) (string, error) {
@@ -103,7 +152,9 @@ func (d *daemon) tryPair(m *telegram.Message) {
 		} else {
 			d.log.Error("marshal pairing senders", "err", err)
 		}
-		if err := d.st.UpdateKV(ctx, set, nil); err != nil {
+		// Conditional on the code still being live, so a wrong code that
+		// raced `rex-tg unpair` cannot resurrect the attempt counts.
+		if _, err := d.st.UpdateKVIf(ctx, "pairing_code_hash", want, set, nil); err != nil {
 			d.log.Error("save pairing attempts", "err", err)
 		}
 		d.log.Warn("wrong pairing code", "from", m.From.ID, "attempts", senders[from], "total", total+1)
@@ -122,15 +173,24 @@ func (d *daemon) tryPair(m *telegram.Message) {
 	// everyone while doctor reports an owner), or a live code behind a
 	// paired owner. On failure nothing is saved and the code stays valid,
 	// so sending it again can still pair.
-	if err := d.st.UpdateKV(ctx, map[string]string{
+	// Conditional on the code hash still being the one checked above: if
+	// `rex-tg unpair` (or a new code) landed in between, this pairing is
+	// stale and must not resurrect an owner after the revocation.
+	paired, err := d.st.UpdateKVIf(ctx, "pairing_code_hash", want, map[string]string{
 		"owner_user_id": strconv.FormatInt(m.From.ID, 10),
 		"owner_chat_id": strconv.FormatInt(m.Chat.ID, 10),
-	}, pairingKeys); err != nil {
+	}, pairingKeys)
+	if err != nil {
 		d.log.Error("save the owner", "err", err)
 		d.say(m.Chat.ID, m.MessageThreadID, "⚠️ The code was right, but rex-tg could not save the pairing. Send the same code again.", nil)
 		return
 	}
+	if !paired {
+		d.log.Warn("pairing code was revoked or replaced while pairing", "from", m.From.ID)
+		return
+	}
 	d.ownerUser, d.ownerChat = m.From.ID, m.Chat.ID
+	d.kb.ownerChat.Store(d.ownerChat)
 	d.log.Info("paired", "owner", m.From.ID)
 	d.sayKeys(m.Chat.ID, m.MessageThreadID, "✅ Paired. Use /agents to list the agents in your Rex panes. /help lists the commands. "+
 		"The buttons under the message box open the panel, the screen, the project, Annotate, Bookmarks, and Templates.")

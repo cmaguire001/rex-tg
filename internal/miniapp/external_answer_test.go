@@ -147,3 +147,42 @@ func TestExternalAnswerUIUsesTailscaleWithoutMiniAppCredentials(t *testing.T) {
 		t.Fatal("external Whole answer must hide its annotation bar")
 	}
 }
+
+// External pages require a paired owner, not just a trusted Tailscale
+// login: after `rex-tg unpair` a learned or configured login must stop
+// reading at once, even before the daemon restarts.
+func TestExternalPagesRequirePairedOwner(t *testing.T) {
+	owner := int64(42)
+	pages := map[string]Page{
+		"whole": {Kind: KindAnswer, Title: "Whole answer", Text: "Saved answer", Dir: "/tmp"},
+	}
+	s := New(fakeToken, func() int64 { return owner }, func(id string) (Page, bool) { p, ok := pages[id]; return p, ok }, nil).
+		WithBookmarks(&fakeBookmarks{}).
+		WithLaunch(&fakeLauncher{}, func(string) bool { return false }).
+		WithAnnotate(&fakeAnnotations{}).
+		WithFiles(func() bool { return true }, func(s string) string { return s }).
+		WithTailnetOnly(true).
+		WithLogins(&fakeLogins{allow: map[string]bool{"me@example.com": true}})
+	if !s.externalAnswerAvailable("me@example.com") || !s.externalBookmarksAvailable("me@example.com") ||
+		!s.externalAnnotateAvailable("me@example.com") || !s.externalFileAvailable(pages["whole"]) {
+		t.Fatal("external pages unavailable while an owner is paired")
+	}
+	owner = 0 // unpaired; the login is still trusted
+	if s.externalAnswerAvailable("me@example.com") || s.externalBookmarksAvailable("me@example.com") ||
+		s.externalAnnotateAvailable("me@example.com") || s.externalFileAvailable(pages["whole"]) {
+		t.Error("external pages still available with no owner paired")
+	}
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	c := caller{t: t, url: server.URL}
+	login := map[string]string{"Tailscale-User-Login": "me@example.com"}
+	for _, path := range []string{"/external/answer?id=whole", "/external/bookmarks", "/external/file?id=whole&path=x.html", "/app?p=whole&from=external-annotate"} {
+		if code, _ := c.doText("GET", path, login); code != http.StatusNotFound {
+			t.Errorf("%s with no owner paired: %d, want 404", path, code)
+		}
+	}
+	external := map[string]string{"Tailscale-User-Login": "me@example.com", externalAnswerHeader: "1"}
+	if code, _ := c.do("GET", "/api/page?id=whole", external, ""); code != http.StatusForbidden {
+		t.Errorf("external API with no owner paired: %d, want 403", code)
+	}
+}

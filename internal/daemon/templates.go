@@ -38,8 +38,12 @@ func (d *daemon) templatesCommand(chat, thread int64) {
 }
 
 // templateSent queues a silent copy in the topic. The template remains saved
-// locally so the owner can use it again.
+// locally so the owner can use it again. The copy goes only to a topic of
+// the paired owner's chat, never to a previous owner's.
 func (d *daemon) templateSent(thread int64, act, text string) {
+	if th, err := d.st.Thread(d.ctx, thread); err != nil || th.ChatID != d.ownerChat {
+		return
+	}
 	d.enqueue(store.OutboxItem{
 		ThreadID: thread, Key: "template:" + act, Kind: "notice", Silent: true,
 		Parts: []store.PartContent{{Content: templateSentNote(text), Format: store.FormatHTML}},
