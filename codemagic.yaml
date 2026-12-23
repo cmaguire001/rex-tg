@@ -35,3 +35,4 @@ workflows:
         script: |
           export PATH="$HOME/.local/bin:$PATH"
           mise exec -- make e2e
+# Rerun trigger 2026-12-23: full make check timeout comparison (fork only).
