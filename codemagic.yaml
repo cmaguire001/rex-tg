@@ -1,0 +1,37 @@
+# Temporary Codemagic config for Chris's fork only (cmaguire001/rex-tg).
+# NOT for upstream arrokh/rex-tg - never include in a PR.
+definitions:
+  instance: &instance
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+  setup_mise: &setup_mise
+    name: "Install mise + toolchain (go 1.27.3)"
+    script: |
+      curl -fsSL https://mise.run | sh
+      export PATH="$HOME/.local/bin:$PATH"
+      mise install
+      mise exec -- go version
+      sw_vers
+      uname -m
+workflows:
+  check:
+    name: full make check + e2e (fork only)
+    <<: *instance
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: '*-mac-check'
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - *setup_mise
+      - name: make check (gofmt, vet, staticcheck, race tests)
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mise exec -- make check
+      - name: make e2e
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mise exec -- make e2e
