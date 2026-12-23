@@ -772,6 +772,9 @@ func (d *daemon) startTab(a newAgent, dir string) (st rex.Started, in string, er
 				return errors.New("cannot verify Rex identity before keep-open launch")
 			}
 		}
+		if err := d.ownerCheck(d.ctx); err != nil {
+			return err
+		}
 		if s, ok := d.ownSession(sessions); ok {
 			// Found by its ID when an agent renamed it; the name check names it
 			// back (keepSessionName).

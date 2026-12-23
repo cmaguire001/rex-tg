@@ -197,7 +197,7 @@ func (d *daemon) queueText(threadID, orig, tgMsg int64, text, kind string, act i
 	// of a previous owner stay open after unpair; queueing the new
 	// owner's text there would also copy it to the revoked chat (the
 	// annot/template sent notes), so every producer is refused here.
-	if th.ChatID != d.ownerChat {
+	if th.ChatID != d.ownerChat || d.ownerCheck(d.ctx) != nil {
 		return false
 	}
 	id := -orig
@@ -206,7 +206,9 @@ func (d *daemon) queueText(threadID, orig, tgMsg int64, text, kind string, act i
 	// unpair ended the old owner's input, while this daemon still
 	// holds that owner in memory. Its row must not be created then.
 	inserted, err := d.st.InsertInboundIf(d.ctx, d.textRow(th, orig, tgMsg, text, kind),
-		"owner_user_id", strconv.FormatInt(d.ownerUser, 10))
+		"owner_user_id", strconv.FormatInt(d.ownerUser, 10),
+		"owner_chat_id", strconv.FormatInt(d.ownerChat, 10),
+		ownerEpochKV, strconv.FormatInt(d.ownerEpoch.Load(), 10))
 	if err != nil {
 		d.log.Warn("queue text", "err", err)
 		return false
@@ -602,21 +604,23 @@ func (d *daemon) startTyping(th store.Thread, in store.Inbound, res prepResult) 
 	pane, text, piVim, claudeVim, guard, steered := res.pane, in.Body, res.rt == agents.Pi, res.rt == agents.Claude, res.guard, res.steered
 	d.spawn(func() {
 		defer cancel()
-		err := d.typeInto(ctx, th.ID, pane, text, delay, submit, piVim, claudeVim, guard)
+		err := d.typeInto(ctx, th.ID, in.UpdateID, pane, text, delay, submit, piVim, claudeVim, guard)
 		d.emit(evTyped{thread: th.ID, in: in, steered: steered, err: err})
 	})
 }
 
 // Outcomes of typeInto that are not plain failures.
 var (
-	errPausedBefore = errors.New("typing is paused")
-	errGoneBefore   = errors.New("the agent is not in front")
-	errTargetBefore = errors.New("the topic or agent session changed")
-	errRetryBefore  = errors.New("the pane could not be checked")
-	errPromptBefore = errors.New("a prompt is on the screen")
-	errStoppedAfter = errors.New("the text was pasted but Enter was not pressed")
-	errPaste        = errors.New("the paste failed")
-	errSubmit       = errors.New("pressing the submit key failed")
+	errPausedBefore  = errors.New("typing is paused")
+	errGoneBefore    = errors.New("the agent is not in front")
+	errTargetBefore  = errors.New("the topic or agent session changed")
+	errRetryBefore   = errors.New("the pane could not be checked")
+	errPromptBefore  = errors.New("a prompt is on the screen")
+	errStoppedAfter  = errors.New("the text was pasted but Enter was not pressed")
+	errRevokedBefore = errors.New("the message was revoked before it was typed")
+	errRevokedAfter  = errors.New("the text was pasted but the message was revoked before Enter")
+	errPaste         = errors.New("the paste failed")
+	errSubmit        = errors.New("pressing the submit key failed")
 )
 
 // safeNow re-checks, right before a key goes out, that typing is not paused
@@ -645,14 +649,21 @@ func (d *daemon) safeKey(ctx context.Context, pane store.Pane) error {
 	case !front:
 		return errGoneBefore
 	}
-	return nil
+	return d.ownerCheck(ctx)
 }
 
 // deliveryCheck binds an in-flight delivery to the topic, conversation and
 // pane checked by prepare. A /clear or resume can replace the conversation
 // without replacing the foreground process. Re-read the binding after the
-// process RPC, which may have been in flight when the topic changed.
-func (d *daemon) deliveryCheck(ctx context.Context, threadID int64, pane store.Pane) error {
+// process RPC, which may have been in flight when the topic changed. When
+// updateID names the inbound row being typed, the row must also still be
+// typing: the worker can wait for the pane lock after the typing
+// transition while unpair refuses the row, and neither the paste nor Enter
+// had reached Rex then. A read error fails closed. Callers pressing keys
+// for a live command pass 0; they still get the owner recheck, so a
+// command authorized from the in-memory owner cannot dispatch after the
+// unpair transaction commits.
+func (d *daemon) deliveryCheck(ctx context.Context, threadID, updateID int64, pane store.Pane) error {
 	if ctx.Err() != nil {
 		return errTargetBefore
 	}
@@ -681,7 +692,17 @@ func (d *daemon) deliveryCheck(ctx context.Context, threadID int64, pane store.P
 		current.Session != pane.Session || current.Block != pane.Block || current.PID != pane.PID || current.ProcessName != pane.ProcessName {
 		return errTargetBefore
 	}
-	return nil
+	if updateID != 0 {
+		in, ok, err := d.st.InboundByID(ctx, updateID)
+		if err != nil {
+			return errRetryBefore
+		}
+		if !ok || in.State != store.InboundTyping {
+			return errRevokedBefore
+		}
+	}
+	// Owner last, after every RPC and store read above.
+	return d.ownerCheck(ctx)
 }
 
 // promptShown reads the screen and tells whether it shows a prompt that
@@ -699,13 +720,13 @@ func (d *daemon) promptShown(ctx context.Context, pane store.Pane) (bool, error)
 // (the agent works), the screen must also show no prompt at both points: a
 // paste would go into the prompt, and Enter would pick its answer. Errors
 // never carry Rex's output, which could hold the typed text.
-func (d *daemon) typeInto(ctx context.Context, threadID int64, pane store.Pane, text string, delay time.Duration, submit string, piVim, claudeVim, guard bool) error {
+func (d *daemon) typeInto(ctx context.Context, threadID, updateID int64, pane store.Pane, text string, delay time.Duration, submit string, piVim, claudeVim, guard bool) error {
 	unlock, err := d.beginPaneInput(ctx, pane.Session, pane.Block)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	check := func() error { return d.deliveryCheck(ctx, threadID, pane) }
+	check := func() error { return d.deliveryCheck(ctx, threadID, updateID, pane) }
 	if err := check(); err != nil {
 		return err
 	}
@@ -743,8 +764,13 @@ func (d *daemon) typeInto(ctx context.Context, threadID int64, pane store.Pane, 
 	if delay > 0 && !sleepCtx(ctx, delay) {
 		return ctx.Err()
 	}
-	// Enter must not reach a shell, and /pause must stop it too.
+	// Enter must not reach a shell, and /pause must stop it too. The row
+	// is re-read here as well: unpair may have refused it while the paste
+	// was in flight, and Enter had not reached Rex then.
 	if err := check(); err != nil {
+		if errors.Is(err, errRevokedBefore) {
+			return errRevokedAfter
+		}
 		return errStoppedAfter
 	}
 	if guard {
@@ -752,6 +778,9 @@ func (d *daemon) typeInto(ctx context.Context, threadID int64, pane store.Pane, 
 			return errStoppedAfter // a prompt came up after the paste
 		}
 		if err := check(); err != nil {
+			if errors.Is(err, errRevokedBefore) {
+				return errRevokedAfter
+			}
 			return errStoppedAfter
 		}
 	}
@@ -775,6 +804,12 @@ func (d *daemon) onTyped(e evTyped) {
 	d.dirty[e.thread] = true
 	now := d.now()
 	switch {
+	case errors.Is(e.err, errRevokedBefore), errors.Is(e.err, errRevokedAfter):
+		// Unpair ended the row while the worker waited or pasted. It
+		// stays refused: no requeue, no unknown, no reaction from the
+		// revoked delivery.
+		d.forget(e.in.UpdateID)
+		return
 	case errors.Is(e.err, errPausedBefore), errors.Is(e.err, errRetryBefore), errors.Is(e.err, errPromptBefore), errors.Is(e.err, errClaudeRecreateDraft), errors.Is(e.err, errCodexRecreateDraft):
 		if th, err := d.st.Thread(d.ctx, e.thread); err == nil && th.Status == store.ThreadClosed {
 			d.refuse(th, e.in, inbound.ReasonTopicNotLive)

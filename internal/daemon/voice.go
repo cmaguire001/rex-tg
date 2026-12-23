@@ -113,6 +113,9 @@ func (d *daemon) runVoiceCommand(ctx context.Context, executable string, args ..
 }
 
 func (d *daemon) transcodeVoiceToWAV(ctx context.Context, ffmpeg, source string) (string, error) {
+	if err := d.ownerCheck(ctx); err != nil {
+		return "", err
+	}
 	f, err := os.CreateTemp(filepath.Dir(source), ".rex-tg-voice-*.wav")
 	if err != nil {
 		return "", fmt.Errorf("create WAV file: %w", err)
@@ -149,6 +152,9 @@ func (d *daemon) transcodeVoiceToWAV(ctx context.Context, ffmpeg, source string)
 }
 
 func (d *daemon) transcribeHex(ctx context.Context, cli, file string) (string, error) {
+	if err := d.ownerCheck(ctx); err != nil {
+		return "", err
+	}
 	args := []string{"transcribe", file}
 	if language := strings.TrimSpace(d.cfg.Voice.Language); language != "" {
 		args = append(args, "--language", language)
@@ -225,6 +231,10 @@ func (d *daemon) setupHex(chatID, threadID int64) {
 			return
 		}
 		edit("Hex isn't installed yet. Installing the Hex app and CLI with Homebrew…")
+		if d.ownerCheck(ctx) != nil {
+			edit("The paired owner changed, so setup stopped. Nothing more was installed or enabled.")
+			return
+		}
 		if _, err := d.runVoiceCommand(ctx, brew, "install", "--cask", "anomalyco/tap/hex"); err != nil {
 			d.log.Warn("install Hex", "err", err)
 			edit("Hex installation did not finish. Check that this Mac can reach Homebrew, then send another voice note to try setup again.")
@@ -244,6 +254,10 @@ func (d *daemon) setupHex(chatID, threadID int64) {
 			return
 		}
 		edit("FFmpeg isn't installed yet. Installing FFmpeg with Homebrew…")
+		if d.ownerCheck(ctx) != nil {
+			edit("The paired owner changed, so setup stopped. Nothing more was installed or enabled.")
+			return
+		}
 		if _, err := d.runVoiceCommand(ctx, brew, "install", "ffmpeg"); err != nil {
 			d.log.Warn("install FFmpeg", "err", err)
 			edit("FFmpeg installation did not finish. Check that this Mac can reach Homebrew, then send another voice note to try setup again.")
@@ -263,6 +277,10 @@ func (d *daemon) setupHex(chatID, threadID int64) {
 	}
 	if !running {
 		edit("Starting Hex to configure voice transcription…")
+		if d.ownerCheck(ctx) != nil {
+			edit("The paired owner changed, so setup stopped. Nothing more was installed or enabled.")
+			return
+		}
 		if _, err := d.runVoiceCommand(ctx, cli, "start"); err != nil {
 			d.log.Warn("start Hex for voice setup", "err", err)
 			edit("I couldn't start Hex to configure voice transcription. Open Hex, then send another voice note to retry setup.")
@@ -271,12 +289,20 @@ func (d *daemon) setupHex(chatID, threadID int64) {
 		running = true
 	}
 	edit("Enabling Hex Labs › Transcribe files…")
+	if d.ownerCheck(ctx) != nil {
+		edit("The paired owner changed, so setup stopped. Nothing more was installed or enabled.")
+		return
+	}
 	if _, err := d.runVoiceCommand(ctx, cli, "labs", "on", "transcribe-files"); err != nil {
 		d.log.Warn("enable Hex file transcription", "err", err)
 		edit("I couldn't enable Hex Labs › Transcribe files. Check Hex, then send another voice note to retry setup.")
 		return
 	}
 	edit("Hex is installed. Downloading and selecting its local speech model…")
+	if d.ownerCheck(ctx) != nil {
+		edit("The paired owner changed, so setup stopped. Nothing more was installed or enabled.")
+		return
+	}
 	if _, err := d.runVoiceCommand(ctx, cli, "model", "install"); err != nil {
 		d.log.Warn("install Hex speech model", "err", err)
 		edit("Hex is installed, but its speech model isn't ready. Check the network connection and available disk space, then send another voice note to retry setup.")

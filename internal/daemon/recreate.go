@@ -219,15 +219,20 @@ func (d *daemon) runRecreate(th store.Thread, updateID int64) {
 			if !op.ExpiresAt.IsZero() && !d.now().Before(op.ExpiresAt) {
 				return errors.New("the Claude exit intent expired")
 			}
-			return d.checkClaudeRecreateIdle(ctx, op)
+			if err := d.checkClaudeRecreateIdle(ctx, op); err != nil {
+				return err
+			}
 		}
 		if op.Runtime == agents.Codex {
 			if !op.ExpiresAt.IsZero() && !d.now().Before(op.ExpiresAt) {
 				return errors.New("the Codex exit intent expired")
 			}
-			return d.checkCodexRecreateIdle(ctx, op)
+			if err := d.checkCodexRecreateIdle(ctx, op); err != nil {
+				return err
+			}
 		}
-		return nil
+		// Owner last, after the Rex and store checks above.
+		return d.ownerCheck(ctx)
 	}
 	if runtime.settle != nil {
 		if _, err := runtime.settle(d, ctx, binding.pane, check); err != nil {
@@ -245,7 +250,7 @@ func (d *daemon) runRecreate(th store.Thread, updateID int64) {
 		fail("Could not verify " + name + "'s neutral empty idle prompt; nothing was sent.")
 		return
 	}
-	if err := d.deliveryCheck(ctx, th.ID, binding.pane); err != nil {
+	if err := d.deliveryCheck(ctx, th.ID, 0, binding.pane); err != nil {
 		fail("The topic or " + name + " process changed; nothing was sent.")
 		return
 	}
@@ -426,7 +431,10 @@ func recreateRuntimeFor(rt agents.Runtime) (recreateRuntime, bool) {
 			settle: func(d *daemon, ctx context.Context, pane store.Pane, check func() error) (bool, error) {
 				return d.settlePiVimChecked(ctx, pane, vimNormal, check)
 			},
-			triggerExit: func(d *daemon, ctx context.Context, _ recreateOperation, pane store.Pane, _ func() error) error {
+			triggerExit: func(d *daemon, ctx context.Context, _ recreateOperation, pane store.Pane, check func() error) error {
+				if err := check(); err != nil {
+					return err
+				}
 				return d.rx.SendKeys(ctx, pane.Session, pane.Block, "ctrl+d")
 			},
 			exitAction: "Ctrl+D",
@@ -776,6 +784,9 @@ func (d *daemon) launchRecreateResume(ctx context.Context, op *recreateOperation
 			return err
 		}
 		*op = issued
+		if err := d.ownerCheck(ctx); err != nil {
+			return err
+		}
 		called = true
 		started, err = d.rx.NewWindow(ctx, op.Session, tab)
 		if err != nil {

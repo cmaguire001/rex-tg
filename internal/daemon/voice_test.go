@@ -14,12 +14,14 @@ func TestTranscodeVoiceToWAVRejectsOutputAtLimit(t *testing.T) {
 	if err := os.WriteFile(source, []byte("synthetic audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	d := &daemon{voiceCommand: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+	f := newRenameFixture(t, false, false)
+	d := f.d
+	d.voiceCommand = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		if len(args) != 17 || args[14] != "-fs" || args[15] != "134217728" {
 			t.Fatalf("ffmpeg arguments = %q", args)
 		}
 		return nil, os.Truncate(args[16], maxVoiceWAVBytes)
-	}}
+	}
 	if _, err := d.transcodeVoiceToWAV(context.Background(), "ffmpeg", source); !errors.Is(err, errVoiceWAVTooLarge) {
 		t.Fatalf("transcode error = %v, want WAV size limit", err)
 	}

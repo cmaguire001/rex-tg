@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -548,7 +549,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 // change that spans several keys is never seen half done, also after a
 // crash. Deletes run first, so a key in both ends with its set value.
 func (s *Store) UpdateKV(ctx context.Context, set map[string]string, deleteKeys []string) error {
-	_, err := s.updateKV(ctx, "", "", set, deleteKeys, "")
+	_, err := s.updateKV(ctx, "", "", set, deleteKeys, "", "")
 	return err
 }
 
@@ -561,8 +562,11 @@ func (s *Store) UpdateKV(ctx context.Context, set map[string]string, deleteKeys 
 // written back to queued by the retry path, after the sweep. One
 // transaction, so a crash cannot leave the owner revoked with live
 // input still eligible, or the input ended with the owner still paired.
-func (s *Store) UpdateKVAndRefuseLiveInput(ctx context.Context, set map[string]string, deleteKeys []string, reason string) error {
-	_, err := s.updateKV(ctx, "", "", set, deleteKeys, reason)
+// bumpKey, when non-empty, is incremented inside the transaction from
+// its current stored value, so concurrent unpair processes cannot
+// regress it with a stale read-modify-write.
+func (s *Store) UpdateKVAndRefuseLiveInput(ctx context.Context, set map[string]string, deleteKeys []string, reason, bumpKey string) error {
+	_, err := s.updateKV(ctx, "", "", set, deleteKeys, reason, bumpKey)
 	return err
 }
 
@@ -574,12 +578,12 @@ func (s *Store) UpdateKVAndRefuseLiveInput(ctx context.Context, set map[string]s
 // so it takes the write lock before deciding: a concurrent writer either
 // committed already (the condition sees its result) or waits.
 func (s *Store) UpdateKVIf(ctx context.Context, condKey, condValue string, set map[string]string, deleteKeys []string) (bool, error) {
-	return s.updateKV(ctx, condKey, condValue, set, deleteKeys, "")
+	return s.updateKV(ctx, condKey, condValue, set, deleteKeys, "", "")
 }
 
 // refuseLiveReason, when non-empty, ends every queued or typing inbound
 // row as refused with that reason, inside the same transaction.
-func (s *Store) updateKV(ctx context.Context, condKey, condValue string, set map[string]string, deleteKeys []string, refuseLiveReason string) (bool, error) {
+func (s *Store) updateKV(ctx context.Context, condKey, condValue string, set map[string]string, deleteKeys []string, refuseLiveReason, bumpKey string) (bool, error) {
 	applied := true
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		if condKey != "" {
@@ -591,6 +595,23 @@ func (s *Store) updateKV(ctx context.Context, condKey, condValue string, set map
 				applied = false
 				return err
 			}
+		}
+		if bumpKey != "" {
+			var cur string
+			err := tx.QueryRowContext(ctx, `SELECT value FROM kv WHERE key=?`, bumpKey).Scan(&cur)
+			if err != nil && err != sql.ErrNoRows {
+				return fmt.Errorf("store: read %q: %w", bumpKey, err)
+			}
+			next := int64(1)
+			if n, perr := strconv.ParseInt(cur, 10, 64); perr == nil && n >= 0 && n < math.MaxInt64 {
+				next = n + 1
+			} else if perr == nil && n == math.MaxInt64 {
+				next = math.MaxInt64
+			}
+			if set == nil {
+				set = map[string]string{}
+			}
+			set[bumpKey] = strconv.FormatInt(next, 10)
 		}
 		for _, key := range deleteKeys {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM kv WHERE key=?`, key); err != nil {

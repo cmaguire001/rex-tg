@@ -376,6 +376,9 @@ func (c *controlPanel) start(a miniapp.ControlAction) (miniapp.ControlResult, <-
 
 // dispatch runs a claimed action (core).
 func (c *controlPanel) dispatch(a miniapp.ControlAction) (miniapp.ControlResult, <-chan miniapp.ControlResult) {
+	if c.d.ownerCheck(c.d.ctx) != nil {
+		return controlFail("The paired owner changed. Refresh the panel."), nil
+	}
 	var res miniapp.ControlResult
 	var wait <-chan miniapp.ControlResult
 	switch a.Op {

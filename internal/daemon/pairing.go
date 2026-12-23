@@ -19,7 +19,12 @@ import (
 )
 
 const (
-	pairingTTL = 10 * time.Minute
+	// ownerEpochKV counts pairing changes: unpair and each successful
+	// pairing move it, in the same transaction as the owner change.
+	// A daemon caches the epoch it authorized under, so a same-account
+	// re-pair does not revive a stale daemon's authorization.
+	ownerEpochKV = "owner_epoch"
+	pairingTTL   = 10 * time.Minute
 	// pairingMaxAttempts is how many wrong codes lock one sender.
 	pairingMaxAttempts = 5
 	// pairingMaxTotal is how many wrong codes from all senders lock pairing for
@@ -77,10 +82,49 @@ func Unpair(ctx context.Context, st *store.Store) (bool, error) {
 	if err := st.UpdateKVAndRefuseLiveInput(ctx, map[string]string{
 		kbKeyKV: newKey(),
 		kbGenKV: strconv.Itoa(nextGen),
-	}, deleteKeys, "unpaired"); err != nil {
+	}, deleteKeys, "unpaired", ownerEpochKV); err != nil {
 		return false, fmt.Errorf("daemon: unpair: %w", err)
 	}
 	return (ok && owner != "") || (chatOK && chat != ""), nil
+}
+
+// nextEpoch is the epoch after the stored one. A missing or corrupt
+// value lands on 1, which no daemon that cached the corrupt value as 0
+// matches.
+func nextEpoch(stored string) int64 {
+	n, err := strconv.ParseInt(stored, 10, 64)
+	if err != nil || n < 0 {
+		return 1
+	}
+	return n + 1
+}
+
+// ownerCheck re-reads the paired owner from the store and requires it
+// to be exactly the owner and pairing epoch this daemon authorized
+// under. Unpair clears the owner and moves the epoch in its
+// transaction, so a live command that arrived before unpair, or one
+// arriving while the old daemon still holds the old owner in memory,
+// fails here instead of dispatching in the commit-to-restart window.
+// A same-account re-pair moves the epoch again, so it does not revive
+// this daemon's stale authorization. A read error fails closed.
+func (d *daemon) ownerCheck(ctx context.Context) error {
+	if d.st == nil {
+		return errRetryBefore
+	}
+	if d.ownerUser == 0 || d.ownerChat == 0 {
+		return errRevokedBefore
+	}
+	kv, err := d.st.GetMany(ctx, "owner_user_id", "owner_chat_id", ownerEpochKV)
+	if err != nil {
+		return errRetryBefore
+	}
+	user, _ := strconv.ParseInt(kv["owner_user_id"], 10, 64)
+	chat, _ := strconv.ParseInt(kv["owner_chat_id"], 10, 64)
+	epoch, _ := strconv.ParseInt(kv[ownerEpochKV], 10, 64)
+	if user != d.ownerUser || chat != d.ownerChat || epoch != d.ownerEpoch.Load() {
+		return errRevokedBefore
+	}
+	return nil
 }
 
 // NewPairingCode creates a one-time pairing code, stores its hash with a
@@ -176,9 +220,17 @@ func (d *daemon) tryPair(m *telegram.Message) {
 	// Conditional on the code hash still being the one checked above: if
 	// `rex-tg unpair` (or a new code) landed in between, this pairing is
 	// stale and must not resurrect an owner after the revocation.
+	epochText, _, err := d.st.Get(ctx, ownerEpochKV)
+	if err != nil {
+		d.log.Error("save the owner", "err", err)
+		d.say(m.Chat.ID, m.MessageThreadID, "⚠️ The code was right, but rex-tg could not save the pairing. Send the same code again.", nil)
+		return
+	}
+	epoch := nextEpoch(epochText)
 	paired, err := d.st.UpdateKVIf(ctx, "pairing_code_hash", want, map[string]string{
 		"owner_user_id": strconv.FormatInt(m.From.ID, 10),
 		"owner_chat_id": strconv.FormatInt(m.Chat.ID, 10),
+		ownerEpochKV:    strconv.FormatInt(epoch, 10),
 	}, pairingKeys)
 	if err != nil {
 		d.log.Error("save the owner", "err", err)
@@ -190,6 +242,7 @@ func (d *daemon) tryPair(m *telegram.Message) {
 		return
 	}
 	d.ownerUser, d.ownerChat = m.From.ID, m.Chat.ID
+	d.ownerEpoch.Store(epoch)
 	d.kb.ownerChat.Store(d.ownerChat)
 	d.log.Info("paired", "owner", m.From.ID)
 	d.sayKeys(m.Chat.ID, m.MessageThreadID, "✅ Paired. Use /agents to list the agents in your Rex panes. /help lists the commands. "+

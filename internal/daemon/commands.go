@@ -611,7 +611,7 @@ func (d *daemon) keysCommand(th store.Thread, upd int64, keys []string, piVim bo
 			return
 		}
 		defer unlock()
-		check := func() error { return d.deliveryCheck(d.ctx, th.ID, pane) }
+		check := func() error { return d.deliveryCheck(d.ctx, th.ID, 0, pane) }
 		if piVim {
 			_, err := d.settlePiVimChecked(d.ctx, pane, vimNormal, check)
 			switch {

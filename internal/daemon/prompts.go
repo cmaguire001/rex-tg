@@ -377,6 +377,10 @@ func (d *daemon) answerWithText(th store.Thread, al store.Alert, text, tag strin
 		say("This question takes only its answers: tap one.")
 		return
 	}
+	if err := d.ownerCheck(ctx); err != nil {
+		say("Not sent: " + err.Error() + ".")
+		return
+	}
 	if err := d.rx.SendKeys(ctx, pane.Session, pane.Block, field); err != nil {
 		say("Could not press the keys.")
 		return
@@ -418,7 +422,8 @@ func (d *daemon) answerWithText(th store.Thread, al store.Alert, text, tag strin
 			return false
 		}
 		rows, cur := promptRows(lines)
-		return cur >= 0 && cur < len(rows) && rows[cur] == field
+		// Owner last, after the Rex RPCs above.
+		return d.ownerCheck(ctx) == nil && cur >= 0 && cur < len(rows) && rows[cur] == field
 	}
 	if !onField(true) {
 		say("Not sent: the question changed. Answer on the Mac.")

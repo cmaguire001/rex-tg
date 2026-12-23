@@ -60,6 +60,9 @@ func (d *daemon) tryCodexStatusRecreateResume(ctx context.Context, op recreateOp
 	if err != nil || fresh != before || !codexStatusProbeNeutralPrompt(fresh, op.CWD) {
 		return false, false // no input was sent; wait for a fresh exact neutral composer
 	}
+	if err := d.ownerCheck(ctx); err != nil {
+		return true, false // revoked: no input, and never retry it as this owner
+	}
 	if err := d.rx.Paste(ctx, op.Session, op.NewBlock, "/status"); err != nil {
 		d.log.Warn("recreate: Codex status Paste outcome unknown; not retrying", "thread", op.ThreadID, "err", err)
 		return true, false
@@ -111,6 +114,9 @@ func (d *daemon) tryCodexStatusRecreateResume(ctx context.Context, op recreateOp
 	}
 	if _, err := checkTarget(); err != nil {
 		d.log.Warn("recreate: Codex status target changed before Enter", "thread", op.ThreadID, "err", err)
+		return true, false
+	}
+	if err := d.ownerCheck(ctx); err != nil {
 		return true, false
 	}
 	if err := d.rx.SendKeys(ctx, op.Session, op.NewBlock, "enter"); err != nil {

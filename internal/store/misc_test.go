@@ -343,4 +343,15 @@ func TestInsertInboundIf(t *testing.T) {
 	if _, ok := must2(s.InboundByID(ctx, 2)); ok {
 		t.Fatal("row exists after conditional inserts were refused")
 	}
+	// Same owner restored under a new pairing epoch: a producer still
+	// holding the old epoch must not insert.
+	noErr(t, s.Set(ctx, "owner_user_id", "7"))
+	noErr(t, s.Set(ctx, "owner_epoch", "2"))
+	in.UpdateID = 3
+	if ok := must(s.InsertInboundIf(ctx, in, "owner_user_id", "7", "owner_epoch", "1")); ok {
+		t.Fatal("inserted under a stale pairing epoch")
+	}
+	if ok := must(s.InsertInboundIf(ctx, in, "owner_user_id", "7", "owner_epoch", "2")); !ok {
+		t.Fatal("not inserted under the current pairing epoch")
+	}
 }

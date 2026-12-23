@@ -19,7 +19,7 @@ func TestStartupKeyboardAfterConcurrentUnpair(t *testing.T) {
 	d, th, _ := deliveryDaemon(t)
 	d.ownerUser, d.ownerChat = 7, 7
 	d.kb.ownerChat.Store(7)
-	for k, v := range map[string]string{"owner_user_id": "7", "owner_chat_id": "7"} {
+	for k, v := range map[string]string{"owner_user_id": "7", "owner_chat_id": "7", ownerEpochKV: "0"} {
 		if err := d.st.Set(d.ctx, k, v); err != nil {
 			t.Fatal(err)
 		}
@@ -53,7 +53,7 @@ func TestStartupKeyboardForPairedOwner(t *testing.T) {
 	d, th, _ := deliveryDaemon(t)
 	d.ownerUser, d.ownerChat = 7, 7
 	d.kb.ownerChat.Store(7)
-	for k, v := range map[string]string{"owner_user_id": "7", "owner_chat_id": "7"} {
+	for k, v := range map[string]string{"owner_user_id": "7", "owner_chat_id": "7", ownerEpochKV: "0"} {
 		if err := d.st.Set(d.ctx, k, v); err != nil {
 			t.Fatal(err)
 		}
@@ -76,7 +76,7 @@ func TestStartupMissingKeyInitDoesNotOverwriteRotation(t *testing.T) {
 	d, _, _ := deliveryDaemon(t)
 	d.ownerUser, d.ownerChat = 7, 7
 	d.kb.ownerChat.Store(7)
-	for k, v := range map[string]string{"owner_user_id": "7", "owner_chat_id": "7"} {
+	for k, v := range map[string]string{"owner_user_id": "7", "owner_chat_id": "7", ownerEpochKV: "0"} {
 		if err := d.st.Set(d.ctx, k, v); err != nil {
 			t.Fatal(err)
 		}
@@ -129,7 +129,7 @@ func round3Topics(t *testing.T) (d *daemon, oldTh, newTh store.Thread, oldConv, 
 	}
 	d.ownerUser, d.ownerChat = 8, 8
 	d.kb.ownerChat.Store(8)
-	for k, v := range map[string]string{"owner_user_id": "8", "owner_chat_id": "8"} {
+	for k, v := range map[string]string{"owner_user_id": "8", "owner_chat_id": "8", ownerEpochKV: "0"} {
 		if err := d.st.Set(d.ctx, k, v); err != nil {
 			t.Fatal(err)
 		}

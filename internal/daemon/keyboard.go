@@ -182,6 +182,7 @@ func (d *daemon) mainKeyboard() *telegram.ReplyKeyboardMarkup {
 // keyboard key is current.
 type ownerKeyboard struct {
 	ownerUser, ownerChat int64
+	ownerEpoch           int64
 	key, gen             string
 	keyOK                bool // kb_key is present (it may still be corrupt)
 }
@@ -192,7 +193,7 @@ type ownerKeyboard struct {
 // point could combine the cached old chat with a key that a concurrent
 // `rex-tg unpair` just rotated, and hand the revoked chat the new key.
 func (d *daemon) ownerKeyboardSnapshot(ctx context.Context) (ownerKeyboard, error) {
-	kv, err := d.st.GetMany(ctx, "owner_user_id", "owner_chat_id", kbKeyKV, kbGenKV)
+	kv, err := d.st.GetMany(ctx, "owner_user_id", "owner_chat_id", ownerEpochKV, kbKeyKV, kbGenKV)
 	if err != nil {
 		return ownerKeyboard{}, err
 	}
@@ -200,6 +201,7 @@ func (d *daemon) ownerKeyboardSnapshot(ctx context.Context) (ownerKeyboard, erro
 	_, snap.keyOK = kv[kbKeyKV]
 	snap.ownerUser, _ = strconv.ParseInt(kv["owner_user_id"], 10, 64)
 	snap.ownerChat, _ = strconv.ParseInt(kv["owner_chat_id"], 10, 64)
+	snap.ownerEpoch, _ = strconv.ParseInt(kv[ownerEpochKV], 10, 64)
 	return snap, nil
 }
 
@@ -270,6 +272,7 @@ func (d *daemon) applyKeyboardSnapshot(ctx context.Context, snap ownerKeyboard) 
 			}
 		}
 		d.ownerUser, d.ownerChat = snap.ownerUser, snap.ownerChat
+		d.ownerEpoch.Store(snap.ownerEpoch)
 		d.kb.ownerChat.Store(snap.ownerChat)
 		s := &kbSnap{key: key, gen: gen}
 		if d.miniAppOn() && len(d.miniSecret) > 0 {

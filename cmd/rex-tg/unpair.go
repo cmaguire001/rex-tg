@@ -121,8 +121,9 @@ func unpairCmd(ctx context.Context, args []string, env Env) int {
 	}
 	if !restarted {
 		fmt.Fprintf(env.Stderr, "rex-tg: WARNING: the revocation is NOT YET IN EFFECT (%s).\n", why)
-		fmt.Fprintln(env.Stderr, "Restart the daemon now if it is running: until it restarts it keeps the old")
-		fmt.Fprintln(env.Stderr, "owner in memory, and that account can still control this Mac. A foreground")
+		fmt.Fprintln(env.Stderr, "Restart the daemon now if it is running: dispatch checks stop new terminal")
+		fmt.Fprintln(env.Stderr, "operations at once, but it keeps the old owner in memory and mirroring to")
+		fmt.Fprintln(env.Stderr, "existing topics continues until it restarts. A foreground")
 		fmt.Fprintln(env.Stderr, "daemon is not restarted by this command; stop and start it yourself.")
 		fmt.Fprintln(env.Stderr, "Then run `rex-tg pair` to pair a new account.")
 		return 1

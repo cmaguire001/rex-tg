@@ -53,9 +53,14 @@ func TestFileReadyAutomationBaselinesAndKeepsRelinkedResultInOriginInbox(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	for k, v := range map[string]string{"owner_user_id": "55", "owner_chat_id": "123"} {
+		if err := st.Set(ctx, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var calls atomic.Int32
 	d := &daemon{
-		ctx: ctx, st: st, ownerUser: def.Owner, home: home,
+		ctx: ctx, st: st, ownerUser: def.Owner, ownerChat: 123, home: home,
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)), now: func() time.Time { return now },
 		timing:          Timing{AutomationCheck: 20 * time.Millisecond}.withDefaults(),
 		automationSlots: make(chan struct{}, 1),

@@ -488,6 +488,9 @@ func (d *daemon) triggerCodexRecreateExit(ctx context.Context, op recreateOperat
 	if err := d.checkRecreateForeground(ctx, op, executable); err != nil {
 		return err
 	}
+	if err := d.ownerCheck(ctx); err != nil {
+		return err
+	}
 	if err := d.rx.Paste(ctx, pane.Session, pane.Block, "/quit"); err != nil {
 		return err
 	}
@@ -513,6 +516,9 @@ func (d *daemon) triggerCodexRecreateExit(ctx context.Context, op recreateOperat
 		return errors.New("the durable Codex exit intent changed")
 	}
 	if err := d.checkRecreateForeground(ctx, op, executable); err != nil {
+		return err
+	}
+	if err := d.ownerCheck(ctx); err != nil {
 		return err
 	}
 	return d.rx.SendKeys(ctx, pane.Session, pane.Block, "enter")

@@ -120,6 +120,9 @@ type renameReport struct {
 // edited here and the answer of Telegram is reported: for a name before the
 // pane is renamed, for auto after it and a scan (so the name is right).
 func (d *daemon) runRename(pl renamePlan) renameReport {
+	if d.ownerCheck(d.ctx) != nil {
+		return renameReport{skips: []string{"the rename (the paired owner changed)"}}
+	}
 	ctx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
 	defer cancel()
 	defer d.invalidateRexPaneNames()
@@ -143,6 +146,10 @@ func (d *daemon) runRename(pl renamePlan) renameReport {
 	label := pl.name
 	if pl.auto {
 		label = autoPaneName
+	}
+	if d.ownerCheck(ctx) != nil {
+		rep.skips = append(rep.skips, "its Rex pane and its tab (the paired owner changed)")
+		return rep
 	}
 	if err := d.rx.RenameBlock(ctx, p.Session, p.Block, label); err != nil {
 		d.log.Warn("rename pane", "pane", p.ID, "err", err)
@@ -202,10 +209,16 @@ func (d *daemon) renameTopicNow(pl renamePlan, rep *renameReport) {
 	}
 	if th.Status == store.ThreadOffline {
 		rep.skips = append(rep.skips, "the topic (it takes the name when the agent runs again)")
-		d.syncTab(th, *conv)
+		if d.ownerCheck(d.ctx) == nil {
+			d.syncTab(th, *conv)
+		}
 		return
 	}
 	name := d.desiredName(th, *conv)
+	if d.ownerCheck(d.ctx) != nil {
+		rep.skips = append(rep.skips, "the topic (the paired owner changed)")
+		return
+	}
 	err = d.editTopic(th, name)
 	c := telegram.Classify(err)
 	d.log.Info("topic renamed by command", "thread", th.ID, "telegram", c.String())
@@ -250,6 +263,13 @@ func (d *daemon) editTopicFor(th store.Thread, name, operation string, retrying 
 	}
 	attempt := 0
 	edit := func(ctx context.Context, tg *telegram.Client) error {
+		// User-initiated edits recheck inside the sender closure; the
+		// queue can hold them past an unpair. Name sync is mirroring.
+		if operation != "topic_name_sync" {
+			if err := d.ownerCheck(ctx); err != nil {
+				return err
+			}
+		}
 		attempt++
 		started := time.Now()
 		if retrying {
@@ -311,6 +331,9 @@ func (d *daemon) renameTab(ctx context.Context, pl renamePlan, p store.Pane) (ta
 				}
 				conv = &c
 			}
+			if d.ownerCheck(ctx) != nil {
+				return tabSkipped, "the paired owner changed"
+			}
 			d.syncTab(th, *conv)
 		}
 		return tabFollows, ""
@@ -346,6 +369,9 @@ func (d *daemon) renameTab(ctx context.Context, pl renamePlan, p store.Pane) (ta
 	}
 	if label == windows[k].Label {
 		return tabRenamed, ""
+	}
+	if d.ownerCheck(ctx) != nil {
+		return tabSkipped, "the paired owner changed"
 	}
 	if err := d.rx.RenameWindow(ctx, p.Session, window, label); err != nil {
 		d.log.Warn("rename tab", "window", window, "err", err)

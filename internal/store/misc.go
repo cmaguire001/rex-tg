@@ -256,25 +256,39 @@ func (s *Store) InsertInbound(ctx context.Context, in Inbound) (bool, error) {
 	return insertInbound(ctx, s.db, in)
 }
 
-// InsertInboundIf is InsertInbound, but only if condKey still holds
-// condValue when the insert lands. It reports false, and stores nothing,
-// when the condition no longer holds or the update_id exists. Queued
-// input uses it with the paired owner as the condition: a producer that
-// finishes after `rex-tg unpair` deleted the owner (media transcription,
-// a control-panel send, a text update the old daemon records before it
-// restarts) must not create a fresh queued row after the unpair sweep
-// ended the old owner's input.
-func (s *Store) InsertInboundIf(ctx context.Context, in Inbound, condKey, condValue string) (bool, error) {
+// InsertInboundIf is InsertInbound, but only if every key/value
+// condition still holds when the insert lands. It reports false, and
+// stores nothing, when a condition no longer holds or the update_id
+// exists. Queued input uses it with the paired owner, chat, and pairing
+// epoch as conditions: a producer that finishes after `rex-tg unpair`
+// deleted the owner (media transcription, a control-panel send, a text
+// update the old daemon records before it restarts) must not create a
+// fresh queued row after the unpair sweep ended the old owner's input,
+// and a same-account re-pair (new epoch) must not revive it either.
+func (s *Store) InsertInboundIf(ctx context.Context, in Inbound, conds ...string) (bool, error) {
+	if len(conds) == 0 || len(conds)%2 != 0 {
+		return false, errors.New("store: insert inbound conditions must be key/value pairs")
+	}
 	state := in.State
 	if state == "" {
 		state = InboundQueued
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO inbound(`+inboundCols+`)
-		SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
-		WHERE EXISTS (SELECT 1 FROM kv WHERE key=? AND value=?)`,
+	where := ""
+	args := []any{
 		in.UpdateID, in.ChatID, nullInt(in.MessageThreadID), nullInt(in.TGMessageID), in.FromID,
 		in.Kind, in.Body, nullStr(in.BodyHash), nullInt(in.ThreadID), state, nullStr(in.Reason),
-		toMsNN(in.CreatedAt), toMs(in.DeliveredAt), nullStr(in.AckedEventKey), condKey, condValue)
+		toMsNN(in.CreatedAt), toMs(in.DeliveredAt), nullStr(in.AckedEventKey),
+	}
+	for i := 0; i < len(conds); i += 2 {
+		if i > 0 {
+			where += " AND "
+		}
+		where += "EXISTS (SELECT 1 FROM kv WHERE key=? AND value=?)"
+		args = append(args, conds[i], conds[i+1])
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO inbound(`+inboundCols+`)
+		SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
+		WHERE `+where, args...)
 	if err != nil {
 		return false, fmt.Errorf("store: insert inbound: %w", err)
 	}

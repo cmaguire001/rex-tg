@@ -56,7 +56,11 @@ func (d *daemon) onUpdate(u telegram.Update) {
 
 // fromOwner is the sender check (design section 9.5, check 1).
 func (d *daemon) fromOwner(from *telegram.User, chatID int64) bool {
-	return d.ownerUser != 0 && from != nil && from.ID == d.ownerUser && chatID == d.ownerChat
+	// The store is re-read, not only the in-memory owner: a command
+	// arriving after the unpair transaction commits, while this daemon
+	// still holds the old owner, is not from the owner any more.
+	return d.ownerUser != 0 && from != nil && from.ID == d.ownerUser && chatID == d.ownerChat &&
+		d.ownerCheck(d.ctx) == nil
 }
 
 // record stores an update before it is handled. inserted is false when the
@@ -76,7 +80,10 @@ func (d *daemon) record(u telegram.Update, m *telegram.Message, kind, body strin
 	// store.
 	var ok bool
 	if state == store.InboundQueued {
-		ok, err = d.st.InsertInboundIf(d.ctx, in, "owner_user_id", strconv.FormatInt(m.From.ID, 10))
+		ok, err = d.st.InsertInboundIf(d.ctx, in,
+			"owner_user_id", strconv.FormatInt(m.From.ID, 10),
+			"owner_chat_id", strconv.FormatInt(m.Chat.ID, 10),
+			ownerEpochKV, strconv.FormatInt(d.ownerEpoch.Load(), 10))
 	} else {
 		ok, err = d.st.InsertInbound(d.ctx, in)
 	}

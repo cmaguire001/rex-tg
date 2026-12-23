@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -102,7 +103,17 @@ func (p *memPane) pressed() string {
 // vimDaemon is a daemon with only what the vim steps use. A key's effect is
 // looked for on 15 reads, 1 ms apart.
 func vimDaemon(t *testing.T, p *memPane) *daemon {
-	return &daemon{ctx: t.Context(), rx: p, timing: Timing{VimPoll: time.Millisecond}.withDefaults()}
+	st, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	for k, v := range map[string]string{"owner_user_id": "1", "owner_chat_id": "1"} {
+		if err := st.Set(t.Context(), k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &daemon{ctx: t.Context(), st: st, rx: p, ownerUser: 1, ownerChat: 1, timing: Timing{VimPoll: time.Millisecond}.withDefaults()}
 }
 
 // pi-vim screens: the label sits on the input box's bottom border.

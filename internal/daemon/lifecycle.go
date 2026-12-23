@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +75,25 @@ func BotCommands() []telegram.BotCommand {
 func (d *daemon) startup(ctx context.Context) error {
 	d.ownerUser = d.kvInt("owner_user_id")
 	d.ownerChat = d.kvInt("owner_chat_id")
+	d.ownerEpoch.Store(d.kvInt(ownerEpochKV))
+	// Materialize a pre-upgrade missing epoch as 0 so producer inserts
+	// can condition on it atomically; insert-if-absent cannot regress
+	// an epoch a concurrent unpair already bumped. A corrupt epoch is
+	// repaired to 1 (no daemon that cached it as 0 matches), and a
+	// materialization failure stops startup rather than silently
+	// refusing every queued producer.
+	if epochText, ok, err := d.st.Get(ctx, ownerEpochKV); err != nil {
+		return fmt.Errorf("daemon: read owner epoch: %w", err)
+	} else if !ok {
+		if _, err := d.st.InsertKey(ctx, ownerEpochKV, "0"); err != nil {
+			return fmt.Errorf("daemon: materialize owner epoch: %w", err)
+		}
+	} else if n, perr := strconv.ParseInt(epochText, 10, 64); perr != nil || n < 0 {
+		if err := d.st.Set(ctx, ownerEpochKV, "1"); err != nil {
+			return fmt.Errorf("daemon: repair owner epoch: %w", err)
+		}
+		d.ownerEpoch.Store(1)
+	}
 	d.kb.ownerChat.Store(d.ownerChat)
 	if v, ok, _ := d.st.Get(ctx, "paused"); ok && v == "1" {
 		d.paused.Store(true)

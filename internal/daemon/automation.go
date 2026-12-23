@@ -21,6 +21,9 @@ func (d *daemon) tickAutomations(now time.Time) {
 	if now.Sub(d.automationLastCheck) < d.timing.AutomationCheck || d.ownerUser == 0 {
 		return
 	}
+	if d.ownerCheck(d.ctx) != nil {
+		return
+	}
 	d.automationLastCheck = now
 	defs, err := d.st.DueAutomationDefinitions(d.ctx, d.ownerUser, now)
 	if err != nil {
@@ -99,9 +102,16 @@ func (d *daemon) startAutomationRun(def automation.Definition, run automation.Ru
 		defer cancel()
 		runner := d.automationRun
 		if runner == nil {
+			exe := d.piExecutable()
 			runner = func(ctx context.Context, prompt string) (string, error) {
-				return automation.RunPiText(ctx, d.piExecutable(), prompt)
+				return automation.RunPiText(ctx, exe, prompt)
 			}
+		}
+		if d.ownerCheck(d.ctx) != nil {
+			// Unpair committed after the claim: the old owner's
+			// automation must not execute in the restart window.
+			_, _ = d.st.SkipAutomationRun(d.ctx, run.ID, "Skipped because the paired owner changed.")
+			return
 		}
 		result, err := runner(ctx, def.Text)
 		if d.ctx.Err() != nil {

@@ -20,6 +20,9 @@ func deliveryDaemon(t *testing.T) (*daemon, store.Thread, time.Time) {
 	d := storeDaemon(t)
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	d.now = func() time.Time { return now }
+	if err := d.st.Set(d.ctx, ownerEpochKV, "0"); err != nil {
+		t.Fatal(err)
+	}
 	d.snd = sender.New(d.st, nil, sender.Options{})
 	d.joining = map[int64]int64{}
 	d.extra = map[int64][]int64{}
@@ -337,7 +340,7 @@ func TestQueueTextAfterUnpairQueuesNothing(t *testing.T) {
 func TestUnpairSurfacesStayClosed(t *testing.T) {
 	d, th, now := deliveryDaemon(t)
 	d.ownerUser, d.ownerChat = 7, 7
-	for k, v := range map[string]string{"owner_user_id": "7", "owner_chat_id": "7"} {
+	for k, v := range map[string]string{"owner_user_id": "7", "owner_chat_id": "7", ownerEpochKV: "0"} {
 		if err := d.st.Set(d.ctx, k, v); err != nil {
 			t.Fatal(err)
 		}

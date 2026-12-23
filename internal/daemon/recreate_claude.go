@@ -329,6 +329,9 @@ func (d *daemon) triggerClaudeRecreateExit(ctx context.Context, op recreateOpera
 	if err := d.checkRecreateForeground(ctx, op, executable); err != nil {
 		return err
 	}
+	if err := d.ownerCheck(ctx); err != nil {
+		return err
+	}
 	if err := d.rx.Paste(ctx, pane.Session, pane.Block, "/exit"); err != nil {
 		return err
 	}
@@ -357,6 +360,9 @@ func (d *daemon) triggerClaudeRecreateExit(ctx context.Context, op recreateOpera
 	// No slow identity or screen checks follow this exact foreground/binding
 	// check: Enter is sent once to the block that showed the selected /exit.
 	if err := d.checkRecreateForeground(ctx, op, executable); err != nil {
+		return err
+	}
+	if err := d.ownerCheck(ctx); err != nil {
 		return err
 	}
 	return d.rx.SendKeys(ctx, pane.Session, pane.Block, "enter")

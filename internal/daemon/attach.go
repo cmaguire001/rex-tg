@@ -157,6 +157,9 @@ func (d *daemon) attachAgentButton(updateID int64, cb *telegram.CallbackQuery, p
 // onAttachAgent performs the local link on the core loop, where topic state is
 // serialized with registry and sender changes.
 func (d *daemon) onAttachAgent(e evAttachAgent) {
+	if d.ownerCheck(d.ctx) != nil {
+		return
+	}
 	if th, ok, err := d.st.ThreadByTopic(d.ctx, e.chatID, e.threadID); err != nil {
 		d.log.Warn("attach: find topic", "err", err)
 		return

@@ -163,6 +163,9 @@ func (d *daemon) holdsAgents(session string) bool {
 // whether it did.
 func (d *daemon) renameSessionBack(s rex.Session) bool {
 	want := strings.TrimSpace(d.cfg.Rex.NewSession)
+	if d.ownerCheck(d.ctx) != nil {
+		return false // unpaired: the stale daemon renames nothing
+	}
 	if err := d.rx.RenameSession(d.ctx, s.ID, want); err != nil {
 		d.log.Warn("new session: name it back", "was", s.Label, "err", err)
 		return false

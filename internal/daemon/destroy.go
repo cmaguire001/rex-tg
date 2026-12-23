@@ -46,6 +46,11 @@ func (d *daemon) destroyCommand(th store.Thread, updateID int64, args string) {
 			return
 		}
 		err := d.snd.Call(sender.PriorityEdit, func(ctx context.Context, tg *telegram.Client) error {
+			// Inside the closure: the sender queue can hold or retry
+			// this job long after a check outside it passed.
+			if err := d.ownerCheck(ctx); err != nil {
+				return err
+			}
 			return tg.DeleteForumTopic(ctx, th.ChatID, th.MessageThreadID)
 		})
 		if err == nil || d.checkTopic(b.thread) == topicCheckDeleted {

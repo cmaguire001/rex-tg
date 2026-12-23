@@ -173,6 +173,10 @@ func (d *daemon) startupSafe(ctx context.Context, st rex.Started, rt agents.Runt
 	if err != nil {
 		return errRetryBefore
 	}
+	// Owner last, after the Rex RPC.
+	if err := d.ownerCheck(ctx); err != nil {
+		return err
+	}
 	if got, ok := registry.Detect(d.rules, p.Foreground); !ok || got != rt || expectedPID <= 0 || p.Foreground.PID != expectedPID {
 		return errGoneBefore
 	}

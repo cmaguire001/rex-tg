@@ -81,8 +81,13 @@ func newRenameFixture(t *testing.T, own, shared bool) *renameFixture {
 		sessions: []rex.Session{{ID: "S1", Label: label}},
 		windows:  []rex.Window{{ID: "W1", Label: "old"}, {ID: "W9", Label: "other"}},
 	}
+	for k, v := range map[string]string{"owner_user_id": "1", "owner_chat_id": "1"} {
+		if err := st.Set(ctx, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cfg := config.Default(t.TempDir())
-	d := &daemon{st: st, ctx: ctx, rx: rx, cfg: cfg, now: time.Now, events: make(chan any, 16), regq: newJobQueue(),
+	d := &daemon{st: st, ctx: ctx, rx: rx, cfg: cfg, now: time.Now, events: make(chan any, 16), regq: newJobQueue(), ownerUser: 1, ownerChat: 1,
 		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		timing: Timing{}.withDefaults()}
 	go func() { // a scan that finds nothing new

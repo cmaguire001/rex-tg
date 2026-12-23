@@ -529,6 +529,9 @@ func (d *daemon) syncTab(th store.Thread, conv store.Conversation) {
 		}
 		return
 	}
+	if d.ownerCheck(d.ctx) != nil {
+		return // unpaired since the checks above: no rename dispatch
+	}
 	if err := d.rx.RenameWindow(d.ctx, p.Session, window, label); err != nil {
 		d.log.Warn("rename tab", "window", window, "err", err)
 		return
@@ -818,6 +821,9 @@ func (d *daemon) openTopic(paneID, replyThread int64, source string, answer func
 		var ft telegram.ForumTopic
 		attempt := 0
 		err = d.snd.Call(sender.PriorityAlert, func(ctx context.Context, tg *telegram.Client) error {
+			if err := d.ownerCheck(ctx); err != nil {
+				return err
+			}
 			attempt++
 			started := time.Now()
 			t, err := tg.CreateForumTopic(ctx, chat, name)

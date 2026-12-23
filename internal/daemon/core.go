@@ -236,6 +236,7 @@ type daemon struct {
 
 	// core
 	ownerUser, ownerChat int64
+	ownerEpoch           atomic.Int64            // pairing epoch this daemon authorized under; see ownerCheck
 	tailers              map[int64]*tailer       // by conversation
 	pending              map[int64]pendingTail   // tailers waiting for their first scan, by conversation
 	trackers             map[int64]*turn.Tracker // by thread
