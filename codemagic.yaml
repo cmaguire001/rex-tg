@@ -15,7 +15,7 @@ definitions:
       uname -m
 workflows:
   check:
-    name: targeted check (fork only)
+    name: full make check + e2e (fork only)
     <<: *instance
     triggering:
       events:
@@ -27,13 +27,11 @@ workflows:
       cancel_previous_builds: true
     scripts:
       - *setup_mise
-      - name: targeted tests
+      - name: make check (gofmt, vet, staticcheck, race tests)
         script: |
           export PATH="$HOME/.local/bin:$PATH"
-          test -z "$(mise exec -- gofmt -l internal cmd)"
-          mise exec -- go vet ./...
-          mise exec -- go build ./...
-          mise exec -- go test -race -parallel=4 -count=1 ./cmd/rex-tg/ -run 'TestUnpair'
-          mise exec -- go test -race -parallel=4 -count=1 ./internal/store/
-          mise exec -- go test -race -parallel=4 -count=1 ./internal/daemon/ -run 'TestUnpair|TestLiveCommand|TestFromOwner|TestSafeKey|TestOwnerCheck|TestDeliveryCheck|TestOnTyped|TestTypingRow|TestStartTyping|TestAutomationRunAfterUnpair|TestDestroyAfterUnpair|TestRunRename|TestSetupHex|TestStartTab|TestStartupSafe|TestJoined|TestQueueText|TestPumpRefuses|TestOnPrepared|TestRekey|TestTickSchedules|TestKeyboardParts|TestShowKeyboard|TestStartupKeyboard|TestStartupMissingKey|TestPickTopic|TestLaunchRejects|TestNotesAndTemplate|TestAutomationSave|TestRename'
-          mise exec -- go test -count=1 ./internal/automation/ ./internal/inbound/ ./internal/config/ ./internal/sender/
+          mise exec -- make check
+      - name: make e2e
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mise exec -- make e2e
