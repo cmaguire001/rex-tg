@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"rex-tg/internal/agents"
 	"rex-tg/internal/inbound"
 	"rex-tg/internal/registry"
+	"rex-tg/internal/rex"
 	"rex-tg/internal/sender"
 	"rex-tg/internal/store"
 )
@@ -273,5 +275,70 @@ func TestUnpairDuringGuardCheckDispatchesNothing(t *testing.T) {
 	}
 	if r.pastes != 0 || r.keys != 0 {
 		t.Fatalf("pastes %d, keys %d; want 0, 0", r.pastes, r.keys)
+	}
+}
+
+// statusRex answers the error-recovery status check, optionally running a
+// hook (unpair) while that RPC is in flight.
+type statusRex struct {
+	*targetRex
+	onStatus func()
+	calls    int
+	// fireOn is the ProgramStatus call (1-based) that runs onStatus;
+	// 0 means the first.
+	fireOn int
+}
+
+func (r *statusRex) ProgramStatus(context.Context, string, string) ([]rex.StatusRecord, error) {
+	r.calls++
+	if r.onStatus != nil && (r.fireOn == 0 || r.calls == r.fireOn) {
+		fn := r.onStatus
+		r.onStatus = nil
+		fn()
+	}
+	return []rex.StatusRecord{{State: "error", UpdatedAt: time.Now(),
+		Owner: &rex.ProcOwner{PID: r.pane.PID, Name: r.pane.ProcessName}}}, nil
+}
+
+// Unpair landing while the error-recovery status RPC is in flight must
+// stop the paste: the row is re-read after that RPC, before dispatch.
+func TestUnpairDuringErrorRecoveryCheckDispatchesNothing(t *testing.T) {
+	f, r := round4Fixture(t)
+	if err := f.d.st.SetPaneState(f.d.ctx, f.pane.ID, "error", "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sr := &statusRex{targetRex: r, onStatus: func() {
+		if _, err := Unpair(f.d.ctx, f.d.st); err != nil {
+			t.Error(err)
+		}
+	}}
+	f.d.rx = sr
+	if err := f.d.typeInto(f.d.ctx, f.th.ID, 200, f.pane, "do the thing", 0, "enter", false, false, false, true); !errors.Is(err, errRevokedBefore) {
+		t.Fatalf("typeInto = %v, want errRevokedBefore", err)
+	}
+	if r.pastes != 0 || r.keys != 0 {
+		t.Fatalf("pastes %d, keys %d; want 0, 0", r.pastes, r.keys)
+	}
+}
+
+// Same window on the Enter side, on the real prepare combination
+// (guard and errorRecovery together): unpair during the second status
+// RPC, after the paste, must stop Enter.
+func TestUnpairDuringErrorRecoverySubmitCheckStopsEnter(t *testing.T) {
+	f, r := round4Fixture(t)
+	if err := f.d.st.SetPaneState(f.d.ctx, f.pane.ID, "error", "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sr := &statusRex{targetRex: r, fireOn: 2, onStatus: func() {
+		if _, err := Unpair(f.d.ctx, f.d.st); err != nil {
+			t.Error(err)
+		}
+	}}
+	f.d.rx = sr
+	if err := f.d.typeInto(f.d.ctx, f.th.ID, 200, f.pane, "do the thing", 0, "enter", false, false, true, true); !errors.Is(err, errRevokedAfter) {
+		t.Fatalf("typeInto = %v, want errRevokedAfter", err)
+	}
+	if r.pastes != 1 || r.keys != 0 {
+		t.Fatalf("pastes %d, keys %d; want 1, 0", r.pastes, r.keys)
 	}
 }

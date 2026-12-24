@@ -821,6 +821,13 @@ func (d *daemon) typeInto(ctx context.Context, threadID, updateID int64, pane st
 	if errorRecovery && !d.errorRecoveryStillSafe(ctx, pane) {
 		return errRetryBefore
 	}
+	if errorRecovery {
+		// The status RPCs above may have been in flight when unpair
+		// refused the row; re-read it after them, before the paste.
+		if err := check(); err != nil {
+			return err
+		}
+	}
 	if err := d.rx.Paste(ctx, pane.Session, pane.Block, text); err != nil {
 		return errPaste
 	}
@@ -849,6 +856,14 @@ func (d *daemon) typeInto(ctx context.Context, threadID, updateID int64, pane st
 	}
 	if errorRecovery && !d.errorRecoveryStillSafe(ctx, pane) {
 		return errStoppedAfter
+	}
+	if errorRecovery {
+		if err := check(); err != nil {
+			if errors.Is(err, errRevokedBefore) {
+				return errRevokedAfter
+			}
+			return errStoppedAfter
+		}
 	}
 	if err := d.rx.SendKeys(ctx, pane.Session, pane.Block, submit); err != nil {
 		return errSubmit
