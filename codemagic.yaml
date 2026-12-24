@@ -1,5 +1,6 @@
 # Temporary Codemagic config for Chris's fork only (cmaguire001/rex-tg).
 # NOT for upstream arrokh/rex-tg - never include in a PR.
+# Split steps so check-run summary localizes failure (2026-12-24).
 definitions:
   instance: &instance
     instance_type: mac_mini_m2
@@ -27,10 +28,16 @@ workflows:
       cancel_previous_builds: true
     scripts:
       - *setup_mise
-      - name: targeted tests
+      - name: gofmt and vet
         script: |
           export PATH="$HOME/.local/bin:$PATH"
-          mise exec -- gofmt -l internal/daemon/typing.go internal/daemon/unpair_round4_test.go
+          test -z "$(mise exec -- gofmt -l internal/daemon/typing.go internal/daemon/unpair_round4_test.go)"
           mise exec -- go vet ./internal/daemon/
+      - name: race targeted unpair tests
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
           mise exec -- go test -race -count=1 -run 'TestUnpairDuringErrorRecovery|TestUnpair' ./internal/daemon/
+      - name: full daemon package
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
           mise exec -- go test -count=1 ./internal/daemon/
