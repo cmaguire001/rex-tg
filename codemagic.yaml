@@ -1,0 +1,45 @@
+# Temporary Codemagic config for Chris's fork only (cmaguire001/rex-tg).
+# NOT for upstream arrokh/rex-tg - never include in a PR.
+# Full make check + make e2e, split steps to localize failure (2026-12-29).
+definitions:
+  instance: &instance
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+  setup_mise: &setup_mise
+    name: "Install mise + toolchain (go 1.27.3)"
+    script: |
+      curl -fsSL https://mise.run | sh
+      export PATH="$HOME/.local/bin:$PATH"
+      mise install
+      mise exec -- go version
+      sw_vers
+      uname -m
+workflows:
+  check:
+    name: full make check + e2e (fork only)
+    <<: *instance
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: '*-mac-check'
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - *setup_mise
+      - name: make check
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mise exec -- make check
+      - name: Install Rex from official stable DMG
+        script: |
+          curl -fsSL -o /tmp/rex.dmg https://blob.superlogical.com/download/rex-app/stable/latest.dmg
+          hdiutil attach /tmp/rex.dmg -nobrowse -mountpoint /tmp/rex-dmg
+          cp -R "/tmp/rex-dmg/Rex.app" /Applications/
+          hdiutil detach /tmp/rex-dmg
+          "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" version
+      - name: make e2e
+        script: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mise exec -- make e2e
