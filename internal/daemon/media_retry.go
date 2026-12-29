@@ -93,19 +93,11 @@ func fileRetryNotice(th store.Thread, updateID, attempt int64) store.OutboxItem 
 	}
 }
 
-func (d *daemon) enqueueFileRetryNotice(th store.Thread, updateID, attempt int64) bool {
-	if _, _, err := d.st.Enqueue(d.ctx, fileRetryNotice(th, updateID, attempt)); err != nil {
-		d.log.Warn("enqueue file retry", "thread", th.ID, "err", err)
-		return false
-	}
-	d.snd.Wake()
-	return true
-}
-
-// enqueueFileRetryNoticeIfOwner is enqueueFileRetryNotice for startup
-// recovery: the notice queues only while th is still the paired owner's
-// topic, checked in the insert's transaction. queued is false with a nil
-// error when the owner changed between the caller's check and the insert.
+// enqueueFileRetryNoticeIfOwner queues a failed-download retry notice
+// only while th is still the paired owner's topic, checked in the
+// insert's transaction, so a download that fails after unpair queues
+// nothing behind the unpair cleanup. queued is false with a nil error
+// when the owner changed; the marker stays for startup recovery.
 func (d *daemon) enqueueFileRetryNoticeIfOwner(th store.Thread, updateID, attempt int64) (queued bool, err error) {
 	_, _, owner, err := d.st.EnqueueIfOwnerChat(d.ctx, fileRetryNotice(th, updateID, attempt), th.ChatID)
 	if err != nil {
@@ -140,12 +132,17 @@ func (d *daemon) fileDownloadFailed(th store.Thread, updateID int64, f fileRetry
 		d.replyTopic(th, fmt.Sprintf("file:%d", updateID), fileFailText)
 		return
 	}
-	if _, _, err := d.st.EnqueueWithInboundBody(d.ctx, updateID, body, fileRetryNotice(th, updateID, 0)); err != nil {
+	_, _, owner, err := d.st.EnqueueWithInboundBodyIfOwnerChat(d.ctx, updateID, body, fileRetryNotice(th, updateID, 0), th.ChatID)
+	if err != nil {
 		d.log.Warn("enqueue file retry", "thread", th.ID, "err", err)
 		d.replyTopic(th, fmt.Sprintf("file:%d", updateID), fileFailText)
 		return
 	}
-	d.snd.Wake()
+	if owner {
+		d.snd.Wake()
+	}
+	// Not the paired owner's topic any more: no notice, and the marker
+	// stays for startup recovery to clear.
 }
 
 // recoverMediaWork restores a retry button for interrupted file workers and
@@ -305,7 +302,7 @@ func (d *daemon) fileRetryDone(e evFileRetryDone) {
 			}
 			return
 		}
-		if d.enqueueFileRetryNotice(e.thread, e.updateID, e.callbackUpdateID) {
+		if queued, _ := d.enqueueFileRetryNoticeIfOwner(e.thread, e.updateID, e.callbackUpdateID); queued {
 			d.removeButtons(e.chatID, e.messageID)
 		}
 		return

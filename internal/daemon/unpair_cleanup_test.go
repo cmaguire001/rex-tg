@@ -2,7 +2,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +14,7 @@ import (
 	"rex-tg/internal/config"
 	"rex-tg/internal/sender"
 	"rex-tg/internal/store"
+	"rex-tg/internal/telegram"
 	"rex-tg/internal/telegram/tgtest"
 )
 
@@ -198,6 +202,15 @@ func TestUnpairEndsPendingNoticeParts(t *testing.T) {
 	// Paired-owner control: while the owner is still paired, a queued
 	// notice is pending and offered to the sender as usual.
 	control := enqueue(27, "notice", "reply:5:help", 1)
+	fileRetry := enqueue(28, "file-retry", "file-retry:81:0", 1)
+	fileRetrySending := enqueue(29, "file-retry", "file-retry:82:0", 1)
+	fileRetryUnknown := enqueue(30, "file-retry", "file-retry:83:0", 1)
+	if err := d.st.MarkPartUnknown(ctx, fileRetryUnknown, 0); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := d.st.ClaimPart(ctx, fileRetrySending, 0, -1); err != nil || !ok {
+		t.Fatalf("claim file-retry part: %v, %v", ok, err)
+	}
 	next, err := d.st.NextParts(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -238,10 +251,20 @@ func TestUnpairEndsPendingNoticeParts(t *testing.T) {
 		{"mirrored answer part", answer, 0, store.OutboxPending},
 		{"sent notice part", sent, 0, store.OutboxSent},
 		{"paired-owner control notice part", control, 0, store.OutboxFailed},
+		{"pending file-retry part", fileRetry, 0, store.OutboxFailed},
+		{"sending file-retry part", fileRetrySending, 0, store.OutboxSending},
+		{"unknown file-retry part", fileRetryUnknown, 0, store.OutboxUnknown},
 	} {
 		if got := partState(c.id, c.part); got != c.want {
 			t.Errorf("%s = %q, want %q", c.what, got, c.want)
 		}
+	}
+	frRow, err := d.st.OutboxRow(ctx, fileRetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frRow.State != store.OutboxFailed || frRow.LastError == "" {
+		t.Errorf("ended file-retry row = state %q, last error %q, want failed with a reason", frRow.State, frRow.LastError)
 	}
 	row, err := d.st.OutboxRow(ctx, notice)
 	if err != nil {
@@ -265,7 +288,7 @@ func TestUnpairEndsPendingNoticeParts(t *testing.T) {
 	for _, p := range next {
 		offered[p.OutboxID] = true
 	}
-	if offered[notice] || offered[control] {
+	if offered[notice] || offered[control] || offered[fileRetry] {
 		t.Error("ended notice is still offered to the sender")
 	}
 	if !offered[answer] || !offered[partNotice] {
@@ -467,6 +490,11 @@ func TestReminderWorkerRechecksOwner(t *testing.T) {
 	if r := d.reminders[alertID]; r.n != 1 || r.busy || !r.last.Equal(prev) {
 		t.Fatalf("reminder after worker recheck = %+v, want the claim given back (n=1, not busy)", r)
 	}
+	// The previous reminder message was not deleted, so its number must
+	// survive: rex-tg still has to delete it when the alert closes.
+	if r := d.reminders[alertID]; r.chat != oldChat || r.msg != 502 {
+		t.Fatalf("reminder after worker recheck forgot the previous message: chat=%d msg=%d, want %d/502", r.chat, r.msg, oldChat)
+	}
 	for _, m := range srv.Messages(oldChat) {
 		if m.FromBot {
 			t.Fatalf("a reminder went to the previous owner's chat: %+v", m)
@@ -542,5 +570,315 @@ func TestRecoverMediaWorkKeepsMarkerOnOwnerReadError(t *testing.T) {
 	}
 	if body() != retryBody {
 		t.Fatal("paired owner's file retry marker cleared; the retry button needs it")
+	}
+}
+
+// Media replies that do not go through replyTopic (voice failures, file
+// too large) and failed-download retry notices queue nothing for a
+// previous owner's topic after unpair, and a refused insert leaves the
+// work marker for startup recovery to clear. The paired owner's still
+// queue, and their markers clear or stay as before.
+func TestMediaNoticesAfterUnpairLeaveMarker(t *testing.T) {
+	d, _ := cleanupDaemon(t)
+	ctx := context.Background()
+	d.ctx = ctx
+	const oldChat, newChat = 1000, 2000
+	setOwner(t, d, 2001, newChat)
+	oldTh := cleanupTopic(t, d, oldChat, 81)
+	newTh := cleanupTopic(t, d, newChat, 82)
+	retryBody, err := encodeFileRetry(fileRetry{FileID: "f1", Name: "a.jpg", Size: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := func(updateID int64, th store.Thread, kind, body string) {
+		if _, err := d.st.InsertInbound(ctx, store.Inbound{
+			UpdateID: updateID, ChatID: th.ChatID, MessageThreadID: th.MessageThreadID,
+			TGMessageID: updateID + 1, FromID: th.ChatID, ThreadID: th.ID,
+			Kind: kind, State: store.InboundDone, Body: body, CreatedAt: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := func(updateID int64) string {
+		in, ok, err := d.st.InboundByID(ctx, updateID)
+		if err != nil || !ok {
+			t.Fatalf("inbound %d: %v, %v", updateID, ok, err)
+		}
+		return in.Body
+	}
+	queued := func(th store.Thread, key string) bool {
+		_, ok, err := d.st.OutboxIDByKey(ctx, th.ID, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	seed(9401, oldTh, "voice", voicePendingBody)
+	seed(9403, oldTh, "file", retryBody)
+	seed(9405, newTh, "voice", voicePendingBody)
+	seed(9407, newTh, "file", retryBody)
+
+	// Voice failure and file-too-large replies for the old owner: not
+	// queued, markers left for startup recovery.
+	if d.mediaWorkNotice(oldTh, 9401, "reply:voice:9401", voiceFailText) {
+		t.Error("voice reply queued for the previous owner")
+	}
+	if queued(oldTh, "reply:voice:9401") || body(9401) != voicePendingBody {
+		t.Errorf("refused voice reply: queued=%v marker=%q, want not queued, marker kept", queued(oldTh, "reply:voice:9401"), body(9401))
+	}
+	if d.mediaWorkNotice(oldTh, 9403, "reply:file-too-large:9403", "too large") {
+		t.Error("file-too-large reply queued for the previous owner")
+	}
+	if queued(oldTh, "reply:file-too-large:9403") || body(9403) != retryBody {
+		t.Errorf("refused file-too-large reply: queued=%v marker kept=%v, want not queued, marker kept", queued(oldTh, "reply:file-too-large:9403"), body(9403) == retryBody)
+	}
+	// The paired owner's queue and clear their markers, as before.
+	if !d.mediaWorkNotice(newTh, 9405, "reply:voice:9405", voiceFailText) {
+		t.Error("voice reply not queued for the paired owner")
+	}
+	if !queued(newTh, "reply:voice:9405") || body(9405) != "" {
+		t.Errorf("paired voice reply: queued=%v marker=%q, want queued, marker cleared", queued(newTh, "reply:voice:9405"), body(9405))
+	}
+	if !d.mediaWorkNotice(newTh, 9407, "reply:file-too-large:9407", "too large") {
+		t.Error("file-too-large reply not queued for the paired owner")
+	}
+	if !queued(newTh, "reply:file-too-large:9407") || body(9407) != "" {
+		t.Errorf("paired file-too-large reply: queued=%v marker=%q, want queued, marker cleared", queued(newTh, "reply:file-too-large:9407"), body(9407))
+	}
+
+	// A download failing after unpair queues no retry notice and leaves
+	// the marker; the paired owner's failure still queues one.
+	f := fileRetry{FileID: "f1", Name: "a.jpg", Size: 3}
+	seed(9411, oldTh, "file", retryBody)
+	seed(9413, newTh, "file", retryBody)
+	d.fileDownloadFailed(oldTh, 9411, f, errors.New("boom"))
+	if queued(oldTh, "file-retry:9411:0") || body(9411) != retryBody {
+		t.Errorf("download failing after unpair: queued=%v marker kept=%v, want not queued, marker kept", queued(oldTh, "file-retry:9411:0"), body(9411) == retryBody)
+	}
+	d.fileDownloadFailed(newTh, 9413, f, errors.New("boom"))
+	if !queued(newTh, "file-retry:9413:0") || body(9413) != retryBody {
+		t.Errorf("paired download failure: queued=%v marker kept=%v, want both", queued(newTh, "file-retry:9413:0"), body(9413) == retryBody)
+	}
+	// Too large on the same path is a media reply, not a retry notice.
+	seed(9415, oldTh, "file", retryBody)
+	d.fileDownloadFailed(oldTh, 9415, f, telegram.ErrTooLarge)
+	if queued(oldTh, "reply:file-too-large:9415") || body(9415) != retryBody {
+		t.Errorf("too-large download after unpair: queued=%v marker kept=%v, want not queued, marker kept", queued(oldTh, "reply:file-too-large:9415"), body(9415) == retryBody)
+	}
+
+	// A retry download finishing after unpair queues no fresh notice,
+	// too-large or not; the paired owner's still does.
+	seed(9421, oldTh, "file", retryBody)
+	d.fileRetryDone(evFileRetryDone{updateID: 9421, callbackUpdateID: 9422, thread: oldTh,
+		chatID: oldChat, messageID: 999, file: f, err: errors.New("boom")})
+	if queued(oldTh, "file-retry:9421:9422") || body(9421) != retryBody {
+		t.Errorf("retry failing after unpair: queued=%v marker kept=%v, want not queued, marker kept", queued(oldTh, "file-retry:9421:9422"), body(9421) == retryBody)
+	}
+	seed(9425, oldTh, "file", retryBody)
+	d.fileRetryDone(evFileRetryDone{updateID: 9425, callbackUpdateID: 9426, thread: oldTh,
+		chatID: oldChat, messageID: 998, file: f, err: telegram.ErrTooLarge})
+	if queued(oldTh, "reply:file-too-large:9425:9426") || body(9425) != retryBody {
+		t.Errorf("retry too large after unpair: queued=%v marker kept=%v, want not queued, marker kept", queued(oldTh, "reply:file-too-large:9425:9426"), body(9425) == retryBody)
+	}
+	seed(9431, newTh, "file", retryBody)
+	d.fileRetryDone(evFileRetryDone{updateID: 9431, callbackUpdateID: 9432, thread: newTh,
+		chatID: newChat, messageID: 997, file: f, err: errors.New("boom")})
+	if !queued(newTh, "file-retry:9431:9432") {
+		t.Error("paired retry failure notice not queued")
+	}
+
+	// Startup recovery clears the markers the refused inserts left, and
+	// queues nothing for the previous owner.
+	if err := d.recoverMediaWork(ctx); err != nil {
+		t.Fatalf("recoverMediaWork = %v, want startup to continue", err)
+	}
+	for _, id := range []int64{9401, 9403, 9411, 9415, 9421, 9425} {
+		if body(id) != "" {
+			t.Errorf("previous owner's marker %d kept after recovery: %q", id, body(id))
+		}
+	}
+}
+
+// The voice setup prompt goes out directly, not through the outbox, so
+// the sweep cannot cancel it: after unpair it must not post to the
+// previous owner's chat. The paired owner still gets it.
+func TestPromptHexSetupSkipsPreviousOwner(t *testing.T) {
+	d, srv := cleanupDaemon(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	d.ctx = ctx
+	go func() { _ = d.snd.Run(ctx) }()
+	const oldChat, newChat = 1000, 2000
+	setOwner(t, d, 2001, newChat)
+	oldTh := cleanupTopic(t, d, oldChat, 81)
+	newTh := cleanupTopic(t, d, newChat, 82)
+
+	d.promptHexSetup(oldTh)
+	d.promptHexSetup(newTh)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(srv.Messages(newChat)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(srv.Messages(newChat)) == 0 {
+		t.Fatal("paired owner never got the voice setup prompt")
+	}
+	for _, m := range srv.Messages(oldChat) {
+		if m.FromBot {
+			t.Fatalf("voice setup prompt went to the previous owner's chat: %+v", m)
+		}
+	}
+}
+
+// The voice setup buttons and their setup worker send directly, not
+// through the outbox: after unpair, a previous owner's tap must not
+// send the action items or start setup (which runs Mac commands), and
+// a setup worker for a previous owner's chat must post nothing. The
+// paired owner still gets both.
+func TestVoiceSetupSkipsPreviousOwner(t *testing.T) {
+	d, srv := cleanupDaemon(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	d.ctx = ctx
+	go func() { _ = d.snd.Run(ctx) }()
+	const oldChat, newChat = 1000, 2000
+	setOwner(t, d, 2001, newChat)
+	cleanupTopic(t, d, oldChat, 81)
+	cleanupTopic(t, d, newChat, 82)
+	d.voiceSetupReady.Store(true)
+
+	cb := func(chat, topic int64) *telegram.CallbackQuery {
+		return &telegram.CallbackQuery{
+			ID:   "cb",
+			From: telegram.User{ID: 1001},
+			Message: &telegram.Message{
+				MessageID: 7, MessageThreadID: topic,
+				Chat: telegram.Chat{ID: chat},
+			},
+		}
+	}
+	d.voiceSetupButton(cb(oldChat, 81), "a")
+	d.voiceSetupButton(cb(oldChat, 81), "y")
+	d.setupHex(oldChat, 81)
+	d.voiceSetupButton(cb(newChat, 82), "a")
+	d.setupHex(newChat, 82)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(srv.Messages(newChat)) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(srv.Messages(newChat)) < 2 {
+		t.Fatalf("paired owner got %d voice setup messages, want action items and setup progress", len(srv.Messages(newChat)))
+	}
+	// Give any wrongly spawned old-owner setup worker a chance to post.
+	time.Sleep(200 * time.Millisecond)
+	for _, m := range srv.Messages(oldChat) {
+		if m.FromBot {
+			t.Fatalf("voice setup posted to the previous owner's chat: %+v", m)
+		}
+	}
+}
+
+// Mid-setup unpair: the setup worker rechecks the stored owner before
+// each edit and state-changing setup command, so a worker whose owner
+// is revoked between steps runs no later command and edits nothing.
+// Each subtest revokes the owner at a different step (inside the fake
+// CLI lookup or command) and pins the gate for the next step.
+func TestVoiceSetupRechecksOwnerMidSetup(t *testing.T) {
+	const chat, topic = 2000, 82
+	all := []string{
+		"brew install --cask anomalyco/tap/hex",
+		"brew install ffmpeg",
+		"hex status --json",
+		"hex start",
+		"hex labs on transcribe-files",
+		"hex model install",
+		"hex status --json",
+	}
+	cases := []struct {
+		name string
+		// revokeAt names the fake lookup/command during which the
+		// stored owner changes; "" never revokes (paired control).
+		revokeAt string
+		want     []string
+	}{
+		{"paired owner completes", "", all},
+		{"revoked at brew lookup", "lookup brew", nil},
+		{"revoked during hex install", all[0], all[:1]},
+		{"revoked during ffmpeg install", all[1], all[:3]}, // read-only status poll is not gated; start gate refuses
+		{"revoked during status check", all[2], all[:3]},
+		{"revoked during hex start", all[3], all[:4]},
+		{"revoked during labs enable", all[4], all[:5]},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, srv := cleanupDaemon(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			d.ctx = ctx
+			go func() { _ = d.snd.Run(ctx) }()
+			setOwner(t, d, 2001, chat)
+			cleanupTopic(t, d, chat, topic)
+			d.timing.VoiceModelPoll = 10 * time.Millisecond
+
+			dir := t.TempDir()
+			fake := func(name string) string {
+				p := filepath.Join(dir, name)
+				if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			paths := map[string]string{"brew": fake("brew"), "hex": fake("hex"), "ffmpeg": fake("ffmpeg")}
+			installed := map[string]bool{"brew": true}
+			revoke := func(at string) {
+				if at == tc.revokeAt {
+					setOwner(t, d, 9999, 9999)
+				}
+			}
+			d.voiceLookPath = func(name string) (string, error) {
+				revoke("lookup " + name)
+				if p, ok := paths[name]; ok && installed[name] {
+					return p, nil
+				}
+				return "", errors.New("not found")
+			}
+			var ran []string
+			statusCalls := 0
+			d.voiceCommand = func(_ context.Context, exe string, args ...string) ([]byte, error) {
+				cmd := filepath.Base(exe) + " " + strings.Join(args, " ")
+				ran = append(ran, cmd)
+				switch cmd {
+				case all[0]:
+					installed["hex"] = true
+				case all[1]:
+					installed["ffmpeg"] = true
+				case "hex status --json":
+					statusCalls++
+					if statusCalls == 1 {
+						revoke(cmd)
+						return []byte(`{"code":"not-running"}`), errors.New("not running")
+					}
+					return []byte(`{"code":"running","model":{"installed":true,"preparing":null},"permissions":{"transcription_model":true}}`), nil
+				}
+				revoke(cmd)
+				return nil, nil
+			}
+
+			d.setupHex(chat, topic)
+
+			if strings.Join(ran, "\n") != strings.Join(tc.want, "\n") {
+				t.Fatalf("setup commands ran %q, want %q", ran, tc.want)
+			}
+			edits := 0
+			for _, m := range srv.Messages(chat) {
+				edits += m.Edits
+			}
+			if tc.revokeAt == "" && edits == 0 {
+				t.Fatal("paired owner setup made no progress edits")
+			}
+			if tc.revokeAt == "lookup brew" && edits != 0 {
+				t.Fatalf("setup edited the progress message %d times after revocation, want 0", edits)
+			}
+		})
 	}
 }

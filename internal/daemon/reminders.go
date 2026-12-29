@@ -173,7 +173,10 @@ func (d *daemon) sendReminder(th store.Thread, a store.Alert, n int, now time.Ti
 		// the claim back, so the count is kept for a later try if the
 		// same account pairs again.
 		if !d.ownerTopic(d.ctx, th) {
-			d.emit(evReminder{alert: alert, notSent: true})
+			// The previous reminder was not deleted, so hand its
+			// number back too: onReminder must not forget a message
+			// rex-tg still has to delete when the alert closes.
+			d.emit(evReminder{alert: alert, chat: oldChat, msg: oldMsg, notSent: true})
 			return
 		}
 		if oldMsg != 0 {

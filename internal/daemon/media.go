@@ -123,6 +123,11 @@ func (d *daemon) media(u telegram.Update, m *telegram.Message, th store.Thread) 
 					d.log.Warn("voice note", "thread", th.ID, "err", err)
 					if err != nil && isVoiceSetupError(err) {
 						d.voiceSetupReady.Store(false)
+						if !d.ownerTopic(d.ctx, th) {
+							// Previous owner: no prompt, and the marker
+							// stays for startup recovery to clear.
+							return
+						}
 						if clearErr := d.st.SetInboundBody(d.ctx, update, ""); clearErr != nil {
 							d.log.Warn("clear interrupted voice marker", "update", update, "err", clearErr)
 							d.mediaWorkNotice(th, update, fmt.Sprintf("reply:voice:%d", update), voiceFailText)
@@ -132,11 +137,9 @@ func (d *daemon) media(u telegram.Update, m *telegram.Message, th store.Thread) 
 						return
 					}
 					if errors.Is(err, errVoiceWAVTooLarge) {
-						if clearErr := d.st.SetInboundBody(d.ctx, update, ""); clearErr != nil {
-							d.log.Warn("clear oversized voice marker", "update", update, "err", clearErr)
-							d.mediaWorkNotice(th, update, fmt.Sprintf("reply:voice:%d", update), voiceFailText)
-							return
-						}
+						// mediaWorkNotice clears the marker in the
+						// insert transaction; a refused insert leaves
+						// it for startup recovery.
 						d.mediaWorkNotice(th, update, fmt.Sprintf("reply:voice:%d", update), voiceTooLargeText)
 						return
 					}

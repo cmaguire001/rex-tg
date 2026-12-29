@@ -10,23 +10,18 @@ const (
 )
 
 // mediaWorkNotice stores the terminal notice and clears the work marker in
-// one transaction. A failed write leaves the marker for startup recovery.
+// one transaction, only while th is still the paired owner's topic: a
+// voice note or download that fails after unpair, before the old daemon
+// exits, queues no reply behind the unpair cleanup. A refused insert (or
+// a failed write) leaves the marker for startup recovery to clear.
 func (d *daemon) mediaWorkNotice(th store.Thread, updateID int64, key, text string) bool {
-	it := store.OutboxItem{
-		ThreadID: th.ID, Key: key, Kind: "notice", Silent: true,
-		Parts: []store.PartContent{{Content: text, Format: store.FormatHTML}},
-	}
-	if _, _, err := d.st.EnqueueWithInboundBody(d.ctx, updateID, "", it); err != nil {
-		d.log.Warn("queue media notice", "update", updateID, "err", err)
-		return false
-	}
-	d.snd.Wake()
-	return true
+	queued, _ := d.mediaWorkNoticeIfOwner(th, updateID, key, text)
+	return queued
 }
 
-// mediaWorkNoticeIfOwner is mediaWorkNotice for startup recovery: the
-// notice queues and the marker clears only while th is still the paired
-// owner's topic, checked in the insert's transaction, so an unpair
+// mediaWorkNoticeIfOwner is the conditional insert behind mediaWorkNotice
+// and startup recovery: the notice queues and the marker clears only
+// while th is still the paired owner's topic, checked in the insert's transaction, so an unpair
 // landing between the caller's owner check and the insert queues nothing
 // behind the unpair cleanup. queued is false with a nil error when the
 // owner changed in that window; the marker is then still there for the

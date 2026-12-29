@@ -176,7 +176,9 @@ func isVoiceSetupError(err error) bool {
 
 func (d *daemon) voiceSetupButton(cb *telegram.CallbackQuery, action string) {
 	th, ok := d.threadOfMessage(cb.Message)
-	if !ok {
+	// Direct sends and Mac commands, not outbox: a previous owner's
+	// tap after unpair (cached-owner callback intake) starts nothing.
+	if !ok || !d.ownerTopic(d.ctx, th) {
 		d.answerCallback(cb.ID, "This topic is closed.", false)
 		return
 	}
@@ -197,13 +199,29 @@ func (d *daemon) voiceSetupButton(cb *telegram.CallbackQuery, action string) {
 	}
 }
 
+// ownerChatID reports whether chatID is still the paired owner's
+// chat, read from the store. Direct sends check it first: the unpair
+// sweep cannot cancel them. A read error fails closed.
+func (d *daemon) ownerChatID(chatID int64) bool {
+	chat, err := d.storedOwnerChatErr(d.ctx)
+	return err == nil && chat != 0 && chat == chatID
+}
+
 func (d *daemon) setupHex(chatID, threadID int64) {
 	d.voiceSetupMu.Lock()
 	defer d.voiceSetupMu.Unlock()
 
+	// A worker started before unpair posts nothing and runs no setup
+	// command for a previous owner; it rechecks before each send, edit,
+	// and state-changing command, so an unpair before a check stops
+	// that step and later ones. A step already past its check, and a
+	// command already running, may still finish.
+	if !d.ownerChatID(chatID) {
+		return
+	}
 	msg, sendErr := d.sendNow(chatID, threadID, "Checking Hex and FFmpeg for local speech-to-text…", nil)
 	edit := func(text string) {
-		if msg.MessageID != 0 {
+		if msg.MessageID != 0 && d.ownerChatID(chatID) {
 			d.editMessage(chatID, msg.MessageID, text, nil)
 		}
 	}
@@ -225,6 +243,9 @@ func (d *daemon) setupHex(chatID, threadID int64) {
 			return
 		}
 		edit("Hex isn't installed yet. Installing the Hex app and CLI with Homebrew…")
+		if !d.ownerChatID(chatID) {
+			return
+		}
 		if _, err := d.runVoiceCommand(ctx, brew, "install", "--cask", "anomalyco/tap/hex"); err != nil {
 			d.log.Warn("install Hex", "err", err)
 			edit("Hex installation did not finish. Check that this Mac can reach Homebrew, then send another voice note to try setup again.")
@@ -244,6 +265,9 @@ func (d *daemon) setupHex(chatID, threadID int64) {
 			return
 		}
 		edit("FFmpeg isn't installed yet. Installing FFmpeg with Homebrew…")
+		if !d.ownerChatID(chatID) {
+			return
+		}
 		if _, err := d.runVoiceCommand(ctx, brew, "install", "ffmpeg"); err != nil {
 			d.log.Warn("install FFmpeg", "err", err)
 			edit("FFmpeg installation did not finish. Check that this Mac can reach Homebrew, then send another voice note to try setup again.")
@@ -263,6 +287,9 @@ func (d *daemon) setupHex(chatID, threadID int64) {
 	}
 	if !running {
 		edit("Starting Hex to configure voice transcription…")
+		if !d.ownerChatID(chatID) {
+			return
+		}
 		if _, err := d.runVoiceCommand(ctx, cli, "start"); err != nil {
 			d.log.Warn("start Hex for voice setup", "err", err)
 			edit("I couldn't start Hex to configure voice transcription. Open Hex, then send another voice note to retry setup.")
@@ -271,12 +298,18 @@ func (d *daemon) setupHex(chatID, threadID int64) {
 		running = true
 	}
 	edit("Enabling Hex Labs › Transcribe files…")
+	if !d.ownerChatID(chatID) {
+		return
+	}
 	if _, err := d.runVoiceCommand(ctx, cli, "labs", "on", "transcribe-files"); err != nil {
 		d.log.Warn("enable Hex file transcription", "err", err)
 		edit("I couldn't enable Hex Labs › Transcribe files. Check Hex, then send another voice note to retry setup.")
 		return
 	}
 	edit("Hex is installed. Downloading and selecting its local speech model…")
+	if !d.ownerChatID(chatID) {
+		return
+	}
 	if _, err := d.runVoiceCommand(ctx, cli, "model", "install"); err != nil {
 		d.log.Warn("install Hex speech model", "err", err)
 		edit("Hex is installed, but its speech model isn't ready. Check the network connection and available disk space, then send another voice note to retry setup.")
@@ -356,5 +389,11 @@ func (d *daemon) waitForHexModel(ctx context.Context, cli string) error {
 }
 
 func (d *daemon) promptHexSetup(th store.Thread) {
+	// Direct send, not outbox: the unpair sweep cannot cancel it, so
+	// check the stored owner first. A previous owner's topic gets no
+	// setup prompt after unpair.
+	if !d.ownerTopic(d.ctx, th) {
+		return
+	}
 	d.replyTopicMarkup(th, voiceSetupPrompt, voiceSetupMarkup())
 }
